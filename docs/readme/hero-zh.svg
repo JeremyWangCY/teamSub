@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="340" viewBox="0 0 1200 340" role="img" aria-labelledby="t d">
+  <title id="t">TeamSub — 会议字幕实时读取与翻译</title>
+  <desc id="d">左侧为 TeamSub 标识与一句话定位，右侧为悬浮字幕条示意：发言人、原文与译文两行，并标注延迟与语言数。</desc>
+
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#527BD4"/>
+      <stop offset="100%" stop-color="#3055A8"/>
+    </linearGradient>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#222325" flood-opacity="0.10"/>
+    </filter>
+  </defs>
+
+  <rect x="1" y="1" width="1198" height="338" rx="24" fill="#FBFAF8" stroke="#E0E0DA" stroke-width="2"/>
+
+  <!-- 标识 -->
+  <g transform="translate(60 50)">
+    <g transform="scale(0.125)">
+      <rect width="512" height="512" rx="115" fill="url(#tile)"/>
+      <rect x="85" y="107" width="342" height="245" rx="77" fill="#FFFFFF"/>
+      <path d="M141 331 L137 418 L226 346 Z" fill="#FFFFFF"/>
+      <rect x="149" y="177" width="214" height="36" rx="18" fill="#2B4FA3"/>
+      <rect x="149" y="248" width="149" height="36" rx="18" fill="#9FB7E8"/>
+    </g>
+
+    <text x="0" y="132" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="62" font-weight="800" letter-spacing="-1.6" fill="#222325">TeamSub</text>
+    <rect x="0" y="150" width="68" height="5" rx="2.5" fill="#4263EB"/>
+    <text x="0" y="190" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="21" font-weight="500" fill="#60636A">读取会议字幕，边看边译。</text>
+
+    <g transform="translate(0 218)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">
+      <rect x="0" y="0" width="74" height="32" rx="16" fill="#4263EB"/>
+      <text x="37" y="21" text-anchor="middle" fill="#FFFFFF">Teams</text>
+      <rect x="86" y="0" width="62" height="32" rx="16" fill="#FFFFFF" stroke="#D7D7D2" stroke-width="1.4"/>
+      <text x="117" y="21" text-anchor="middle" fill="#60636A">飞书</text>
+      <rect x="160" y="0" width="56" height="32" rx="16" fill="#FFFFFF" stroke="#D7D7D2" stroke-width="1.4"/>
+      <text x="188" y="21" text-anchor="middle" fill="#60636A">UIA</text>
+      <rect x="228" y="0" width="92" height="32" rx="16" fill="#FFFFFF" stroke="#D7D7D2" stroke-width="1.4"/>
+      <text x="274" y="21" text-anchor="middle" fill="#60636A">13 语言</text>
+    </g>
+  </g>
+
+  <!-- 悬浮字幕条 -->
+  <g transform="translate(636 46)">
+    <rect x="0" y="0" width="500" height="248" rx="16" fill="#FFFFFF" filter="url(#soft)"/>
+    <rect x="0" y="0" width="5" height="248" rx="2.5" fill="#4263EB"/>
+
+    <circle cx="34" cy="34" r="5" fill="#2FB364"/>
+    <text x="50" y="40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" fill="#222325">实时字幕</text>
+    <text x="466" y="40" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#878A91">延迟 &lt; 1s</text>
+    <line x1="0" y1="62" x2="500" y2="62" stroke="#EAEAE6" stroke-width="1.5"/>
+
+    <!-- 条目一：原文 -->
+    <circle cx="34" cy="94" r="13" fill="#EAEFFD"/>
+    <text x="34" y="100" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700" fill="#2B6CB8">发</text>
+    <text x="58" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="700" fill="#222325">发言人</text>
+    <text x="58" y="128" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="17" fill="#222325">会议客户端的字幕原文</text>
+    <text x="58" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" fill="#60636A">Live caption text, as rendered</text>
+
+    <line x1="24" y1="174" x2="476" y2="174" stroke="#F3F3F1" stroke-width="1.5"/>
+
+    <!-- 条目二：合并后的整句 -->
+    <circle cx="34" cy="202" r="13" fill="#E8F7EE"/>
+    <text x="34" y="208" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700" fill="#2A816A">译</text>
+    <text x="58" y="208" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="700" fill="#222325">碎句合并后</text>
+    <text x="58" y="234" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="16" fill="#60636A">同一人的续写折成一句，再翻译</text>
+  </g>
+</svg>

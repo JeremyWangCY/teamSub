@@ -9,7 +9,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-4263EB" alt="Windows 10/11 x64">
   <img src="https://img.shields.io/badge/python-3.12-2B4FA3" alt="Python 3.12">
-  <img src="https://img.shields.io/badge/version-0.2.8-25804A" alt="v0.2.8">
+  <img src="https://img.shields.io/badge/version-0.3.0-25804A" alt="v0.3.0">
   <img src="https://img.shields.io/badge/license-MIT-60636A" alt="MIT">
 </p>
 
@@ -121,6 +121,6 @@ python -m unittest discover -s tests -p 'test_*.py' -v
 
 ---
 
-当前版本 v0.2.8。自动更新与失败恢复见 [更新说明](docs/UPDATING.md)，客户端兼容性实测范围见 [兼容性说明](docs/COMPATIBILITY.md)。
+当前版本 v0.3.0。自动更新与失败恢复见 [更新说明](docs/UPDATING.md)，客户端兼容性实测范围见 [兼容性说明](docs/COMPATIBILITY.md)。
 
 MIT，见 [LICENSE](LICENSE)。

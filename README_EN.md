@@ -7,7 +7,7 @@
   &nbsp;&nbsp;|&nbsp;&nbsp;
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-4263EB" alt="Windows 10/11 x64">
   <img src="https://img.shields.io/badge/python-3.12-2B4FA3" alt="Python 3.12">
-  <img src="https://img.shields.io/badge/version-0.2.8-25804A" alt="v0.2.8">
+  <img src="https://img.shields.io/badge/version-0.3.0-25804A" alt="v0.3.0">
   <img src="https://img.shields.io/badge/license-MIT-60636A" alt="MIT">
 </p>
 
@@ -119,6 +119,6 @@ Covers version comparison, request privacy, corrupt/truncated/interrupted downlo
 
 ---
 
-Current version v0.2.8. Auto-update and failure recovery are in [docs/UPDATING.md](docs/UPDATING.md); tested client compatibility is in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+Current version v0.3.0. Auto-update and failure recovery are in [docs/UPDATING.md](docs/UPDATING.md); tested client compatibility is in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 MIT, see [LICENSE](LICENSE).

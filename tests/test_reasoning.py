@@ -29,6 +29,35 @@ class CandidateTests(unittest.TestCase):
     def test_unknown_level_is_noop(self):
         self.assertEqual(TR.reasoning_candidates("whatever"), [])
 
+    def test_default_config_reasoning_is_off(self):
+        self.assertEqual(TR.Config().reasoning, "off")
+
+    def test_siliconflow_prefers_enable_thinking(self):
+        cands = TR.reasoning_candidates("off", base_url="https://api.siliconflow.cn/v1")
+        self.assertEqual(cands[0], ("enable_thinking", {"enable_thinking": False}))
+
+    def test_siliconflow_overrides_stale_reasoning_effort(self):
+        seen = []
+
+        def post(url, payload, headers, timeout):
+            seen.append(payload)
+            return {"choices": [{"message": {"content": json.dumps(
+                {"translations": ["你好"]})}}]}
+
+        cfg = TR.Config(
+            model="deepseek-ai/DeepSeek-V3.2",
+            base_url="https://api.siliconflow.cn/v1",
+            api_key="k",
+            reasoning="off",
+            reasoning_field="reasoning_effort",
+        )
+        provider = TR.OpenAICompatProvider(cfg)
+        provider._post = post
+        self.assertEqual(provider.translate(["hello"], "en", "zh"), ["你好"])
+        self.assertEqual(seen[0].get("enable_thinking"), False)
+        self.assertNotIn("reasoning_effort", seen[0])
+        self.assertEqual(cfg.reasoning_field, "enable_thinking")
+
 
 class RejectTests(unittest.TestCase):
     def test_unknown_argument_is_param_rejection(self):

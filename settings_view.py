@@ -109,14 +109,14 @@ def open_settings(self, page="服务"):
         reason_row.pack(anchor='w')
         sel_reason = UK.Segmented(reason_row, list(REASONING_LABELS), height=36, bg=W)
         sel_reason.pack(side='left')
-        sel_reason.set(REASONING_TITLES.get(self.tcfg.reasoning, '自动'))
+        sel_reason.set(REASONING_TITLES.get(self.tcfg.reasoning, '关'))
         probing = {'on': False}
 
         def do_probe():
             if probing['on']:
                 return
             probing['on'] = True
-            level = REASONING_LABELS.get(sel_reason.get(), 'auto')
+            level = REASONING_LABELS.get(sel_reason.get(), 'off')
             candidate = copy.deepcopy(self.tcfg)
             candidate.engine = _LABEL_TO_ENGINE[sel_engine.get()]
             candidate.model = e_model.get().strip()
@@ -870,7 +870,7 @@ def open_settings(self, page="服务"):
             self.tcfg.enabled = bool(sw_tr.get())
             self.tcfg.engine = _LABEL_TO_ENGINE[sel_engine.get()]
             self.tcfg.base_url = e_base.get().strip()
-            self.tcfg.reasoning = REASONING_LABELS.get(sel_reason.get(), 'auto')
+            self.tcfg.reasoning = REASONING_LABELS.get(sel_reason.get(), 'off')
             self.tcfg.model = e_model.get().strip()
             self.tcfg.api_key = e_key.get().strip()
             self.tcfg.azure_region = e_region.get().strip()

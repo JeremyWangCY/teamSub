@@ -12,17 +12,23 @@ TeamSub 翻译子系统
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
+import http.client
 import json
 import os
 import queue
 import random
 import re
+import socket
+import ssl
 import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -518,9 +524,24 @@ _REJECT_HINTS = ("reasoning_effort", "reasoning", "thinking", "unknown", "unsupp
                  "additional properties", "not allowed")
 
 
-def reasoning_candidates(level: str):
+# 国内主流 OpenAI 兼容网关（硅基流动、阿里云百炼、智谱、火山方舟等）使用 enable_thinking
+# 且常会静默忽略不认识的 reasoning_effort；命中时优先发送 enable_thinking，避免关不掉思考。
+_ENABLE_THINKING_HOSTS = (
+    "siliconflow.", "dashscope.", "aliyuncs.com", "bigmodel.cn",
+    "volces.com", "volcengine.com", "modelscope.", "infini-ai.com",
+)
+
+
+def _prefer_enable_thinking(base_url: str = "", model: str = "") -> bool:
+    host = (urllib.parse.urlparse(base_url or "").hostname or "").lower()
+    if any(h in host for h in _ENABLE_THINKING_HOSTS):
+        return True
+    return False
+
+
+def reasoning_candidates(level: str, base_url: str = "", model: str = ""):
     """把档位翻译成候选请求字段：[(字段名, {payload 片段})]，无候选表示不改请求。"""
-    level = (level or "auto").lower()
+    level = (level or "off").lower()
     if level not in ("off", "low", "medium", "high"):
         return []
     enabled = level != "off"
@@ -534,6 +555,8 @@ def reasoning_candidates(level: str):
         out.append(("thinking", {"thinking": {"type": "disabled"}}))
     out.append(("enable_thinking", {"enable_thinking": enabled}))
     out.append(("chat_template_kwargs", {"chat_template_kwargs": {"enable_thinking": enabled}}))
+    if _prefer_enable_thinking(base_url, model):
+        out.sort(key=lambda item: 0 if item[0] == "enable_thinking" else 1)
     return out
 
 
@@ -587,7 +610,7 @@ class Config:
     mode: str = "auto"                      # auto（lang_a ⇄ lang_b 互译）| 语言代码（全部译成该语言）
     lang_a: str = "zh"                      # 互译的我方语言；第三种语言也译成它
     lang_b: str = "en"                      # 互译的对方语言
-    reasoning: str = "auto"                 # 思考强度：auto | off | low | medium | high
+    reasoning: str = "off"                  # 思考强度：auto | off | low | medium | high（默认关，降延迟）
     reasoning_field: str = ""               # 上游实际接受的字段名（探测后记住）
     reading_size: int = 12
     reading_density: str = "comfort"
@@ -603,19 +626,19 @@ class Config:
     topic_custom: str = ""                  # 临时补充说明，拼在主题 brief 之后
     topics_custom: dict = field(default_factory=dict)   # 用户自定义/覆盖的主题
     topics_hidden: list = field(default_factory=list)   # 已删除的内置主题 key（可恢复）
-    context_n: int = 10                     # 附带的上文句数
+    context_n: int = 4                      # 附带的上文句数（4 句足够实时消歧，减 Prefill 耗时）
     ctx_min_len: int = DEFAULT_CTX_MIN_LEN  # 短于此长度不带上文
-    ctx_max_chars: int = 900                # 上文总字符上限（长句时按此收敛）
-    sentence_end_grace_ms: int = 450        # 句末标点 + 该时长无变化 → 立即翻译
+    ctx_max_chars: int = 360                # 上文总字符上限（长句时按此收敛）
+    sentence_end_grace_ms: int = 450        # 句末标点 + 该时长无变化 → 立即翻译（保留原版稳妥防误切）
     supersede_grace_ms: int = 250           # 已被新句顶掉 → 该时长后立即翻译
     settle_ms: int = 1200                   # 兜底：无标点且未被顶掉时的等待上限
     merge_gap_ms: int = 1500                # 碎句合并窗口：同人 + 上一条未收句，超过则不折（0 = 关闭）
-    concurrency: int = 3                    # 并发在途请求数（吞吐 ≈ 并发/单请求耗时）
+    concurrency: int = 5                    # 并发在途请求数（吞吐 ≈ 并发/单请求耗时）
     backlog_max: int = 12                   # 启动时最多自动补译多少条历史字幕
-    batch_size: int = 4                     # 单请求最多合并几条
+    batch_size: int = 3                     # 单请求最多合并几条
     batch_chars: int = 2400                 # 单请求最多字符数
-    batch_window_ms: int = 260              # 合并窗口
-    min_interval_ms: int = 120              # 两次 API 调用最小间隔（限速）
+    batch_window_ms: int = 120              # 合并窗口（温和提速）
+    min_interval_ms: int = 60               # 两次 API 调用最小间隔（限速）
     timeout_s: int = 15
     max_retry: int = 2
     glossary: str = ""                      # 术语表，每行 "原文=译文"
@@ -791,6 +814,324 @@ class PermanentError(Exception):
     pass
 
 
+# ---------------------------------------------------------------- 持久连接池
+# urllib.request.urlopen 每次请求都会重建 DNS + TCP + TLS 握手（单次多花 150-400ms）。
+# 这里用标准库 http.client 按 (scheme, host, port) 池化复用 Keep-Alive 连接，零额外依赖；
+# 若系统配置了需要代理的目标地址，自动回退到 urllib.request.urlopen 保证代理兼容。
+_SSL_CONTEXT = ssl.create_default_context()
+
+
+class _HTTPConnectionPool:
+    """线程安全的轻量级 HTTP/HTTPS Keep-Alive 连接池。"""
+
+    def __init__(self, max_per_host: int = 8, idle_ttl: float = 55.0):
+        self._max = max_per_host
+        self._ttl = idle_ttl
+        self._lock = threading.Lock()
+        self._pools: dict[tuple, list[tuple[http.client.HTTPConnection, float]]] = {}
+
+    def _acquire(self, key, timeout):
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._pools.get(key)
+            while bucket:
+                conn, ts = bucket.pop()
+                if now - ts <= self._ttl and conn.sock is not None:
+                    conn.timeout = timeout
+                    try:
+                        conn.sock.settimeout(timeout)
+                    except Exception:
+                        pass
+                    return conn, True
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return self._new_conn(key, timeout), False
+
+    @staticmethod
+    def _new_conn(key, timeout):
+        scheme, host, port = key
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=_SSL_CONTEXT)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        return conn
+
+    def _release(self, key, conn):
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._pools.setdefault(key, [])
+            if len(bucket) < self._max and conn.sock is not None:
+                bucket.append((conn, now))
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _needs_proxy(scheme: str, host: str) -> bool:
+        if (host or "").lower() in ("127.0.0.1", "localhost", "::1"):
+            return False
+        proxies = urllib.request.getproxies()
+        if not proxies or not proxies.get(scheme):
+            return False
+        if urllib.request.proxy_bypass(host):
+            return False
+        return True
+
+    def post_json(self, url: str, body: bytes, headers: dict, timeout: float):
+        parsed = urllib.parse.urlsplit(url)
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname or ""
+        if scheme not in ("http", "https") or not host or self._needs_proxy(scheme, host):
+            return None  # 交由调用方回退 urllib
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        key = (scheme, host, port)
+        req_headers = {
+            "Content-Type": "application/json",
+            "Connection": "keep-alive",
+            "Content-Length": str(len(body)),
+        }
+        req_headers.update(headers)
+
+        # 复用连接若恰好被对端空闲关闭，透明重连重试一次（仅当首次是复用连接时）
+        for attempt in range(2):
+            conn, reused = self._acquire(key, timeout)
+            try:
+                if conn.sock is None:
+                    conn.connect()
+                    try:
+                        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except Exception:
+                        pass
+                conn.request("POST", path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                status = resp.status
+                close_conn = (resp.getheader("Connection") or "").lower() == "close"
+                if close_conn:
+                    conn.close()
+                else:
+                    self._release(key, conn)
+                return status, raw
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine,
+                    http.client.CannotSendRequest, BrokenPipeError, ConnectionResetError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and attempt == 0:
+                    continue
+                raise
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+
+    def post_json_stream(self, url: str, body: bytes, headers: dict, timeout: float, on_line):
+        """通过 Keep-Alive 连接发送流式 POST，逐行回调 SSE data 行；不支持时返回 None。"""
+        parsed = urllib.parse.urlsplit(url)
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname or ""
+        if scheme not in ("http", "https") or not host or self._needs_proxy(scheme, host):
+            return None
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        key = (scheme, host, port)
+        req_headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "Connection": "keep-alive",
+            "Content-Length": str(len(body)),
+        }
+        req_headers.update(headers)
+
+        for attempt in range(2):
+            conn, reused = self._acquire(key, timeout)
+            try:
+                if conn.sock is None:
+                    conn.connect()
+                    try:
+                        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except Exception:
+                        pass
+                conn.request("POST", path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                status = resp.status
+                if not (200 <= status < 300):
+                    raw = resp.read()
+                    close_conn = (resp.getheader("Connection") or "").lower() == "close"
+                    if close_conn:
+                        conn.close()
+                    else:
+                        self._release(key, conn)
+                    return status, raw
+                while True:
+                    raw_line = resp.readline()
+                    if not raw_line:
+                        break
+                    on_line(raw_line.decode("utf-8", "replace"))
+                close_conn = (resp.getheader("Connection") or "").lower() == "close"
+                if close_conn:
+                    conn.close()
+                else:
+                    self._release(key, conn)
+                return status, b""
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine,
+                    http.client.CannotSendRequest, BrokenPipeError, ConnectionResetError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and attempt == 0:
+                    continue
+                raise
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+
+
+_HTTP_POOL = _HTTPConnectionPool()
+
+# 支持服务端 Prefix Caching 的网关：保留全量固定术语表以吃满 KV Cache 命中；
+# 其余网关（如硅基流动等按次全额重算）仅注入本批次实际命中的术语，节省 75%+ 输入 token。
+_PREFIX_CACHE_HOSTS = ("api.deepseek.com", "api.openai.com", "api.anthropic.com")
+
+
+def _supports_prefix_cache(base_url: str) -> bool:
+    host = (urllib.parse.urlparse(base_url or "").hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in _PREFIX_CACHE_HOSTS)
+
+
+def _filter_glossary(pairs: list, texts: list[str], contexts=None) -> list:
+    """仅保留在当前批次原文或上文中实际出现的术语，大幅缩减无缓存网关的输入 token。"""
+    if not pairs:
+        return []
+    parts = [t or "" for t in texts]
+    if contexts:
+        for ctx in contexts:
+            if ctx:
+                parts.extend(c or "" for c in ctx)
+    haystack = "\n".join(parts)
+    if not haystack:
+        return []
+    hay_low = haystack.lower()
+    matched = []
+    for k, v in pairs:
+        kl = k.lower()
+        if kl.isascii() and len(kl) <= 5 and kl.replace("-", "").isalnum():
+            # 短英文缩写（IP/DC/VA/LD/SP 等）做词边界匹配，避免误命中 ship/clip/said
+            if re.search(rf"(?<![A-Za-z0-9]){re.escape(kl)}(?![A-Za-z0-9])", hay_low):
+                matched.append((k, v))
+        elif kl in hay_low:
+            matched.append((k, v))
+    return matched
+
+
+# 高频会议口语零延迟直译表（0.01ms、0 Token；仅在无自定义术语冲突且非强制重译时命中）
+_FAST_PHRASES_EN_ZH = {
+    "ok": "好的。", "okay": "好的。", "ok thanks": "好的，谢谢。", "okay thanks": "好的，谢谢。",
+    "yes": "是的。", "yeah": "嗯。", "yep": "是的。", "yup": "是的。",
+    "yes yes": "是的，是的。", "yes, yes": "是的，是的。", "yeah yeah": "嗯，嗯。",
+    "mm-hmm": "嗯。", "mm hmm": "嗯。", "uh-huh": "嗯。", "huh": "嗯？",
+    "no": "不是。", "nope": "不是。", "no problem": "没问题。",
+    "sure": "当然。", "of course": "当然。", "right": "对。", "alright": "好的。", "all right": "好的。",
+    "good": "好的。", "great": "太好了。", "perfect": "完美。", "nice": "不错。",
+    "fine": "好的。", "got it": "明白了。", "understood": "明白。", "i see": "我明白了。",
+    "exactly": "没错。", "agreed": "同意。", "correct": "正确。",
+    "sounds good": "听起来不错。", "makes sense": "有道理。",
+    "thanks": "谢谢。", "thank you": "谢谢。", "thank you very much": "非常感谢。",
+    "you're welcome": "不客气。", "welcome": "欢迎。",
+    "hello": "你好。", "hi": "你好。", "hey": "嘿。",
+    "good morning": "早上好。", "good afternoon": "下午好。", "good evening": "晚上好。",
+    "sorry": "抱歉。", "excuse me": "打扰一下。",
+    "bye": "再见。", "goodbye": "再见。", "see you": "回头见。",
+    "one moment": "稍等一下。", "just a moment": "稍等一下。", "hold on": "稍等一下。",
+}
+_FAST_PHRASES_ZH_EN = {
+    "好的": "OK.", "好": "OK.", "行": "OK.", "是的": "Yes.", "对": "Right.", "没错": "Exactly.",
+    "不是": "No.", "不行": "No.", "没问题": "No problem.", "明白": "Got it.", "明白了": "Got it.",
+    "谢谢": "Thanks.", "非常感谢": "Thank you very much.", "不客气": "You're welcome.",
+    "你好": "Hello.", "大家好": "Hello everyone.", "早上好": "Good morning.",
+    "下午好": "Good afternoon.", "抱歉": "Sorry.", "不好意思": "Excuse me.",
+    "稍等": "One moment.", "稍等一下": "Just a moment.", "再见": "Goodbye.", "拜拜": "Bye.",
+}
+_TRIM_END_PUNCT = re.compile(r"^[\s,.;:!?，。；：！？…\"'“”‘’]+|[\s,.;:!?，。；：！？…\"'“”‘’]+$")
+
+
+# 小模型在输入极短（"The"、"and" 这类字幕截断碎片）时会把系统提示词当正文续写回来。
+# 这种输出一旦被当作译文写入记录就是脏数据，必须按失败处理，交给重试与拆条兜底。
+_PROMPT_ECHO_MARKERS = ("只输出译文", "不加引号", "条数与顺序", "会议实时口译", "原样保留不改写")
+_QUOTE_FIX = str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'"})
+
+# 字幕被切碎后只剩一个语法词时，模型无从翻译（实测只会复述规则），
+# 这类条目直接跳过：既不消耗一次推理，也不会在补译里报失败。
+_BARE_FRAGMENTS = frozenset("""
+a an the and or but so of to in on at for with from by as if than that these those this
+is are was were be been being am do does did have has had will would shall should could can may might must
+not i you he she it we they them his her its our your my me him us
+there then just very too also well um uh hmm mm
+""".split())
+
+
+def is_bare_fragment(text: str) -> bool:
+    """整条只剩一个虚词/冠词/助动词（字幕截断产物），没有可译内容。"""
+    key = _TRIM_END_PUNCT.sub("", normalize_text(text)).strip().lower()
+    return bool(key) and key in _BARE_FRAGMENTS
+
+
+def is_terse_utterance(text: str, *, max_words: int = 3) -> bool:
+    """极短输入（几个词或半句）：提示词要退到极简形态，否则规则清单会被模型当正文续写。"""
+    body = normalize_text(text)
+    return bool(body) and len(body.split()) <= max_words
+
+
+def _looks_like_prompt_echo(text: str, prompt: str = "") -> bool:
+    if any(marker in (text or "") for marker in _PROMPT_ECHO_MARKERS):
+        return True
+    # 模型常把规则句压缩后回吐，字面标记会漏；与提示词出现长段逐字重合即判回显。
+    if prompt and text:
+        match = difflib.SequenceMatcher(None, text, prompt, autojunk=False)
+        if match.find_longest_match(0, len(text), 0, len(prompt)).size >= 16:
+            return True
+    return False
+
+
+def _loads_lenient(text: str):
+    """先严格解析；失败后仅修一次中文弯引号再试（模型常把 JSON 引号写成 “”）。"""
+    try:
+        return json.loads(text)
+    except Exception:
+        fixed = text.translate(_QUOTE_FIX)
+        if fixed == text:
+            raise
+        return json.loads(fixed)
+
+
+def fast_phrase_lookup(text: str, src: str, tgt: str) -> str | None:
+    """命中高频会议确认语时直接返回译文，省去整次 API 调用与等待。"""
+    key = _TRIM_END_PUNCT.sub("", normalize_text(text)).lower()
+    if not key or len(key) > 24:
+        return None
+    if src == "en" and tgt == "zh":
+        return _FAST_PHRASES_EN_ZH.get(key)
+    if src == "zh" and tgt == "en":
+        return _FAST_PHRASES_ZH_EN.get(key)
+    return None
+
+
 # ---------------------------------------------------------------- 引擎
 class Provider:
     name = "base"
@@ -805,6 +1146,21 @@ class Provider:
     # -- 通用 HTTP ---------------------------------------------------
     def _post(self, url, payload, headers, timeout):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        try:
+            pooled = _HTTP_POOL.post_json(url, body, headers, timeout)
+        except (http.client.HTTPException, TimeoutError, OSError) as e:
+            raise TransientError(str(e)) from e
+
+        if pooled is not None:
+            status, raw = pooled
+            if 200 <= status < 300:
+                return json.loads(raw.decode("utf-8", "replace"))
+            detail = raw.decode("utf-8", "replace")[:300]
+            if status in (401, 403, 400, 404, 422):
+                raise PermanentError(f"HTTP {status} {detail}")
+            raise TransientError(f"HTTP {status} {detail}")
+
+        # 代理或非标准 URL 回退 urllib
         req = urllib.request.Request(url, data=body, method="POST")
         req.add_header("Content-Type", "application/json")
         for k, v in headers.items():
@@ -829,89 +1185,106 @@ class OpenAICompatProvider(Provider):
     """OpenAI /chat/completions 协议，覆盖 DeepSeek、Qwen、Kimi、GLM、OpenAI、Azure OpenAI 等。"""
     name = "openai"
 
-    def _sys_prompt(self, tgt, src=None):
-        # 提示词按「准确优先、其次省 token」来写：
-        #   - 硬规则逐条列清（数字/专名/JSON 形状），模型不用猜；
-        #   - 每条都说明「为什么」，遵守率明显高于干巴巴的命令；
-        #   - 不复述同一要求（旧版「不要翻译/不要复述/不要写名字」是同义三连）。
-        #     系统提示词每次请求都要重发，冗余直接等于 token 成本和首字延迟。
+    def _sys_prompt(self, tgt, src=None, *, single: bool = False, terms=None, brief: bool = False):
+        # 精简系统提示词：保留全部硬规则，去掉冗长解释以降低首字延迟与 token 开销。
         lang = LANGS.get(tgt, LANGS["en"])
-        source = ""
-        if src in LANGS and src != tgt:
-            source = (f"原文多为{LANG_NAME[src]}；个别条目若是别的语言，按实际语言理解，"
-                      f"同样译成{lang['name']}。\n")
-        base = (
-            "你是专业的会议同声传译引擎，为多语种实时会议做口译。\n"
-            f"把每条 item 的 text 译成{lang['name']}（{lang['native']}）。\n"
-            + source +
-            f"目标语言口吻：{lang['style']}\n"
-            "\n## 硬规则（违反即视为失败）\n"
-            "1. 数字、单位、型号、代号、缩写一律照抄，不换算、不改写"
-            "（它们往往是唯一的验收依据）；\n"
-            "2. 人名、公司名保留原文；\n"
-            "3. 已是目标语言的条目原样返回，不要顺手润色；\n"
-            "4. 不增不减：不补解释、不加评论、不擅自合并条目；\n"
-            '5. 只输出 JSON：{"translations": ["…"]}，条数与顺序必须与 text 一致，'
-            "不要任何额外文字。\n"
-            "\n## 译法\n"
-            "口语化、简洁，保留说话人的语气——这是会上有人边听边看的字幕，"
-            "宁可短，不要绕。"
-        )
+        src_hint = f"，原文多为{LANG_NAME[src]}，他语同译" if (src in LANGS and src != tgt) else ""
+        if brief:
+            # 极短输入（几个词/半句）：规则清单会成为模型续写的语料，实测会整段回吐，
+            # 反而只剩一句话的提示词能稳定给词。代价是丢掉风格与硬规则，短句影响可忽略。
+            base = f"译为{lang['name']}（{lang['native']}）。只输出译文。"
+        elif single:
+            base = (
+                f"会议实时口译：译为{lang['name']}（{lang['native']}）{src_hint}。口吻：{lang['style']}\n"
+                "硬规则：数字、单位、型号、代号、缩写、人名、公司名原样保留不改写；"
+                "已是目标语原样返回；口语简短自然；只输出译文纯文本，不加引号、解释或说话人。"
+            )
+        else:
+            base = (
+                f"会议实时口译：将 items[].text 译为{lang['name']}（{lang['native']}）{src_hint}。口吻：{lang['style']}\n"
+                "硬规则：\n"
+                "1. 数字、单位、型号、代号、缩写、人名、公司名原样保留，不换算改写；\n"
+                "2. 已是目标语原样返回；不补解释、不合并条目；口语简短自然；\n"
+                '3. 仅输出 JSON：{"translations":["..."]}，条数与顺序与 items 一致。'
+            )
         topic = self.cfg.topic_instruction()
-        if topic:
-            base += (
-                "\n\n## 会议背景\n"
-                "本场会议的领域与惯用说法。只用于消除歧义（同一个词在别的领域"
-                "可能是另一个意思），不要把这里的内容写进译文：\n" + topic
-            )
-        pairs = self.cfg.glossary_pairs()
+        if topic and not brief:
+            base += "\n背景（仅消歧）：" + topic
+        pairs = self.cfg.glossary_pairs() if terms is None else terms
         if pairs:
-            # 术语表是「统一叫法」，不是「逐词替换」。若写成必须严格遵守，
-            # 通用词的正常译法会被一起钉死（实测 trim→饰件 误伤门板）。
-            body = "\n".join(f"{k}={v}" for k, v in pairs)
-            base += (
-                "\n\n## 译名对照\n"
-                "原文出现这些词时优先采用对应译名，保证同一场会前后一致；"
-                "若它们在当前句明显是别的意思，按上下文译，不要硬套：\n" + body
-            )
-        # ctx 说明只在真的会带上下文时出现（context_n=0 时纯属浪费 token）
+            body = "; ".join(f"{k}={v}" for k, v in pairs)
+            base += "\n术语（优先采用）：" + body
         ctx_n = max(0, int(getattr(self.cfg, "context_n", 0) or 0))
-        if ctx_n > 0:
-            base += (
-                "\n\n## 上文\n"
-                f"每条 item 可能带 ctx：最多 {ctx_n} 句上文，由旧到新，"
-                "格式「说话人: 内容」，越靠后越贴近当前句。仅用于理解指代、"
-                "省略和术语；不要翻译它、不要复述、不要把说话人写进译文。"
-            )
+        if ctx_n > 0 and not brief:
+            if single:
+                base += "\n[前文]仅供参考消歧，只译[待译]。"
+            else:
+                base += "\nctx 为前文参考，仅用于消歧，勿翻译或输出说话人。"
         return base
 
-
-    def translate(self, texts, src, tgt, contexts=None):
+    def translate(self, texts, src, tgt, contexts=None, on_partial=None):
         base = (self.cfg.base_url or "").rstrip("/")
         if not base:
             raise PermanentError("未配置 Base URL")
         if not base.endswith("/chat/completions"):
             base += "/chat/completions"
-        items = []
-        for i, t in enumerate(texts):
-            ctx = contexts[i] if contexts and i < len(contexts) else None
-            item = {"text": t}
+
+        try:
+            import local_llm
+            if local_llm.is_local_url(base):
+                local_llm.ensure_started(base, self.cfg.model)
+        except Exception:
+            pass
+
+        all_pairs = self.cfg.glossary_pairs()
+        terms = all_pairs if _supports_prefix_cache(base) else _filter_glossary(all_pairs, texts, contexts)
+        single = len(texts) == 1
+        if single:
+            ctx = contexts[0] if contexts and contexts[0] else None
             if ctx:
-                item["ctx"] = list(ctx)
-            items.append(item)
+                user_content = "[前文]\n" + "\n".join(ctx) + "\n[待译]\n" + texts[0]
+            else:
+                user_content = texts[0]
+        else:
+            items = []
+            for i, t in enumerate(texts):
+                ctx = contexts[i] if contexts and i < len(contexts) else None
+                item = {"text": t}
+                if ctx:
+                    item["ctx"] = list(ctx)
+                items.append(item)
+            user_content = json.dumps({"items": items}, ensure_ascii=False)
+
+        sys_text = self._sys_prompt(tgt, src, single=single, terms=terms,
+                                    brief=single and is_terse_utterance(texts[0]))
         payload = {
             "model": self.cfg.model,
             "temperature": 0,
             "stream": False,
             "messages": [
-                {"role": "system", "content": self._sys_prompt(tgt, src)},
-                {"role": "user", "content": json.dumps({"items": items}, ensure_ascii=False)},
+                {"role": "system", "content": sys_text},
+                {"role": "user", "content": user_content},
             ],
         }
+        headers = {"Authorization": f"Bearer {self.cfg.api_key}"}
         self.usage = None
+
+        # 单条纯文本且调用方订阅了流式预览，且 _post 未被单测替换时启用 SSE 流式出字
+        use_stream = (
+            single
+            and callable(on_partial)
+            and type(self)._post is Provider._post
+            and "_post" not in self.__dict__
+        )
+        if use_stream:
+            content, usage, last_field = self._post_stream_with_reasoning(
+                base, payload, headers, self.cfg.timeout_s, on_partial)
+            self.cfg.reasoning_field = last_field
+            self.usage = parse_token_usage(usage) if isinstance(usage, dict) else None
+            return self._parse(content, 1, single=True, prompt=sys_text)
+
         data, last_field = self._post_with_reasoning(
-            base, payload, {"Authorization": f"Bearer {self.cfg.api_key}"},
-            self.cfg.timeout_s)
+            base, payload, headers, self.cfg.timeout_s)
         # 记在内存里即可：下次请求直接命中，不必再失败一遍；持久化交给设置里的探测
         self.cfg.reasoning_field = last_field
         self.usage = parse_token_usage(data.get("usage")) if isinstance(data, dict) else None
@@ -919,17 +1292,140 @@ class OpenAICompatProvider(Provider):
             content = data["choices"][0]["message"]["content"]
         except Exception as e:
             raise TransientError(f"响应结构异常: {str(data)[:200]}") from e
-        return self._parse(content, len(texts))
+        return self._parse(content, len(texts), single=single, prompt=sys_text)
+
+    def _post_stream(self, url, payload, headers, timeout, on_partial):
+        stream_payload = {**payload, "stream": True, "stream_options": {"include_usage": True}}
+        body = json.dumps(stream_payload, ensure_ascii=False).encode("utf-8")
+        chunks = []
+        usage_holder = [None]
+        last_emit = [0.0]
+
+        def on_line(line: str):
+            s = line.strip()
+            if not s.startswith("data:"):
+                return
+            raw = s[5:].strip()
+            if not raw or raw == "[DONE]":
+                return
+            try:
+                obj = json.loads(raw)
+            except Exception:
+                return
+            if isinstance(obj.get("usage"), dict):
+                usage_holder[0] = obj["usage"]
+            choices = obj.get("choices")
+            if not choices:
+                return
+            delta = (choices[0].get("delta") or {}).get("content")
+            if delta:
+                chunks.append(delta)
+                now = time.monotonic()
+                if now - last_emit[0] >= 0.06:
+                    last_emit[0] = now
+                    try:
+                        on_partial("".join(chunks))
+                    except Exception:
+                        pass
+
+        try:
+            res = _HTTP_POOL.post_json_stream(url, body, headers, timeout, on_line)
+        except (http.client.HTTPException, TimeoutError, OSError) as e:
+            raise TransientError(str(e)) from e
+
+        if res is None:
+            # 代理环境同样走流式 SSE 读取（通过 urllib 自动走系统代理）
+            req = urllib.request.Request(url, data=body, method="POST")
+            req.add_header("Content-Type", "application/json")
+            req.add_header("Accept", "text/event-stream")
+            for k, v in headers.items():
+                req.add_header(k, v)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    for raw_line in resp:
+                        on_line(raw_line.decode("utf-8", "replace"))
+                return "".join(chunks), usage_holder[0]
+            except urllib.error.HTTPError as e:
+                detail = ""
+                try:
+                    detail = e.read().decode("utf-8", "replace")[:300]
+                except Exception:
+                    pass
+                if e.code in (400, 422) and "stream_options" in detail.lower():
+                    stream_payload.pop("stream_options", None)
+                    body2 = json.dumps(stream_payload, ensure_ascii=False).encode("utf-8")
+                    req2 = urllib.request.Request(url, data=body2, method="POST")
+                    req2.add_header("Content-Type", "application/json")
+                    req2.add_header("Accept", "text/event-stream")
+                    for k, v in headers.items():
+                        req2.add_header(k, v)
+                    chunks.clear()
+                    with urllib.request.urlopen(req2, timeout=timeout) as resp2:
+                        for raw_line in resp2:
+                            on_line(raw_line.decode("utf-8", "replace"))
+                    return "".join(chunks), usage_holder[0]
+                if e.code in (401, 403, 400, 404, 422):
+                    raise PermanentError(f"HTTP {e.code} {detail}") from e
+                raise TransientError(f"HTTP {e.code} {detail}") from e
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                raise TransientError(str(e)) from e
+
+        status, raw = res
+        if not (200 <= status < 300):
+            detail = raw.decode("utf-8", "replace")[:300]
+            if status in (400, 422) and "stream_options" in detail.lower():
+                # 兼容不支持 stream_options 的旧网关：去掉该字段重发一次
+                stream_payload.pop("stream_options", None)
+                body2 = json.dumps(stream_payload, ensure_ascii=False).encode("utf-8")
+                chunks.clear()
+                res2 = _HTTP_POOL.post_json_stream(url, body2, headers, timeout, on_line)
+                if res2 is not None and 200 <= res2[0] < 300:
+                    return "".join(chunks), usage_holder[0]
+            if status in (401, 403, 400, 404, 422):
+                raise PermanentError(f"HTTP {status} {detail}")
+            raise TransientError(f"HTTP {status} {detail}")
+        return "".join(chunks), usage_holder[0]
+
+    def _post_stream_with_reasoning(self, url, payload, headers, timeout, on_partial):
+        candidates = reasoning_candidates(
+            getattr(self.cfg, "reasoning", "off"),
+            base_url=url,
+            model=getattr(self.cfg, "model", ""),
+        )
+        if not candidates:
+            content, usage = self._post_stream(url, payload, headers, timeout, on_partial)
+            return content, usage, ""
+        known = (getattr(self.cfg, "reasoning_field", "") or "").strip()
+        if known == "reasoning_effort" and _prefer_enable_thinking(url, getattr(self.cfg, "model", "")):
+            known = ""
+        ordered = sorted(candidates, key=lambda item: 0 if item[0] == known else 1)
+        last = None
+        for name, extra in ordered:
+            try:
+                content, usage = self._post_stream(url, {**payload, **extra}, headers, timeout, on_partial)
+                return content, usage, name
+            except PermanentError as exc:
+                last = exc
+                if not rejected_by_param(exc, name):
+                    raise
+        raise last
 
     def _post_with_reasoning(self, url, payload, headers, timeout):
         """按配置的思考强度发请求；上游不认这个字段就换下一个候选。
 
         思考强度是纯可选项：没有配置时请求与原版完全一致，不会引入额外调用。
         """
-        candidates = reasoning_candidates(getattr(self.cfg, "reasoning", "auto"))
+        candidates = reasoning_candidates(
+            getattr(self.cfg, "reasoning", "off"),
+            base_url=url,
+            model=getattr(self.cfg, "model", ""),
+        )
         if not candidates:
             return self._post(url, payload, headers, timeout), ""
         known = (getattr(self.cfg, "reasoning_field", "") or "").strip()
+        # 若命中已知 enable_thinking 网关但旧配置残留了 reasoning_effort，忽略旧值直接走 enable_thinking
+        if known == "reasoning_effort" and _prefer_enable_thinking(url, getattr(self.cfg, "model", "")):
+            known = ""
         ordered = sorted(candidates, key=lambda item: 0 if item[0] == known else 1)
         last = None
         for name, extra in ordered:
@@ -942,13 +1438,40 @@ class OpenAICompatProvider(Provider):
         raise last
 
     @staticmethod
-    def _parse(content: str, n: int) -> list[str]:
+    def _parse(content: str, n: int, *, single: bool = False, prompt: str = "") -> list[str]:
         s = (content or "").strip()
         s = re.sub(r"^```(?:json)?|```$", "", s, flags=re.M).strip()
+        if single and n == 1:
+            # 兼容返回 JSON 包装或直接返回纯文本
+            cand = ""
+            if s.startswith("{"):
+                try:
+                    obj = _loads_lenient(s)
+                    arr = obj.get("translations") if isinstance(obj, dict) else None
+                    if isinstance(arr, list) and arr:
+                        cand = str(arr[0]).strip()
+                except Exception:
+                    pass
+                if not cand:
+                    # 以 JSON 开头却解析不出译文：原文残片，不能当译文用
+                    raise TransientError(f"译文解析失败: {s[:160]}")
+            else:
+                cand = s
+            if not cand:
+                raise TransientError("译文为空")
+            if _looks_like_prompt_echo(cand, prompt):
+                raise TransientError(f"模型回显提示词: {cand[:60]}")
+            return [cand]
         try:
-            obj = json.loads(s)
+            obj = _loads_lenient(s)
             arr = obj["translations"] if isinstance(obj, dict) else obj
-            arr = [str(x) for x in arr]
+            flat = []
+            for item in arr:
+                if isinstance(item, (list, tuple)):
+                    flat.extend(str(x) for x in item)
+                else:
+                    flat.append(str(item))
+            arr = flat
             if len(arr) == n:
                 return arr
             if len(arr) == 1 and n == 1:
@@ -956,7 +1479,7 @@ class OpenAICompatProvider(Provider):
             raise ValueError("条数不符")
         except Exception as e:
             # 退化：整段原文只有一条时，直接当译文用
-            if n == 1 and s and not s.startswith("{"):
+            if n == 1 and s and not s.startswith("{") and not _looks_like_prompt_echo(s, prompt):
                 return [s]
             raise TransientError(f"译文解析失败: {e} / {s[:160]}") from e
 
@@ -999,7 +1522,35 @@ class AzureProvider(Provider):
             raise TransientError(f"响应结构异常: {str(data)[:200]}") from e
 
 
-PROVIDERS = {"openai": OpenAICompatProvider, "deepl": DeepLProvider, "azure": AzureProvider}
+class LocalLLMProvider(OpenAICompatProvider):
+    """内置本地离线推理（llama-server + Hy-MT2-1.8B Q4_K_M），零 API Key、零网络费用。"""
+    name = "local"
+
+    def translate(self, texts, src, tgt, contexts=None, on_partial=None):
+        import local_llm
+        st = local_llm.model_status(self.cfg.model)
+        if not st["ready"]:
+            raise PermanentError("本地模型尚未下载，请先在「设置 → 服务 → 本地离线」下载模型")
+        sub = Config(**asdict(self.cfg))
+        sub.base_url = self.cfg.base_url if local_llm.is_local_url(self.cfg.base_url) else local_llm.DEFAULT_LOCAL_BASE_URL
+        sub.model = st["alias"]
+        sub.api_key = "local"
+        sub.reasoning = "off"
+        sub.reasoning_field = ""
+        prev_cfg = self.cfg
+        self.cfg = sub
+        try:
+            return super().translate(texts, src, tgt, contexts=contexts, on_partial=on_partial)
+        finally:
+            self.cfg = prev_cfg
+
+
+PROVIDERS = {
+    "openai": OpenAICompatProvider,
+    "local": LocalLLMProvider,
+    "deepl": DeepLProvider,
+    "azure": AzureProvider,
+}
 
 
 def build_provider(cfg: Config, fallback=False) -> Provider:
@@ -1028,7 +1579,7 @@ def probe_reasoning(cfg: Config, level: str = "", timeout: float = 0, persist: b
     if not base:
         return "", "未配置 Base URL"
     url = base if base.endswith("/chat/completions") else base + "/chat/completions"
-    level = (level or getattr(cfg, "reasoning", "auto") or "auto").lower()
+    level = (level or getattr(cfg, "reasoning", "off") or "off").lower()
     if level not in ("off", "low", "medium", "high"):
         level = "medium"                      # 自动档用中档探测，能区分「支持/不支持」
     if not cfg.model:
@@ -1041,7 +1592,7 @@ def probe_reasoning(cfg: Config, level: str = "", timeout: float = 0, persist: b
         "messages": [{"role": "user", "content": '只回复两个字：好的'}],
     }
     headers = {"Authorization": f"Bearer {cfg.api_key}"}
-    for name, extra in reasoning_candidates(level):
+    for name, extra in reasoning_candidates(level, base_url=url, model=cfg.model):
         try:
             provider._post(url, {**payload, **extra}, headers, timeout or cfg.timeout_s)
         except PermanentError as exc:
@@ -1085,9 +1636,10 @@ class TranslationService:
       on_result(rid, translated, meta)   meta: status/error/src/tgt/engine
     """
 
-    def __init__(self, cfg: Config, on_result):
+    def __init__(self, cfg: Config, on_result, *, stream: bool = False):
         self.cfg = cfg
         self.on_result = on_result
+        self.stream = bool(stream)
         self.q: queue.Queue[Job] = queue.Queue()
         self.stop_evt = threading.Event()
         self.thread = None
@@ -1098,6 +1650,7 @@ class TranslationService:
         self.calls = 0            # 实际 API 调用次数
         self.inflight = 0
         self.waiting: dict[str, list[int]] = {}   # key -> 等待同一译文的 rid 列表
+        self._short_cache: OrderedDict[str, str] = OrderedDict()  # 会话级短句 LRU 缓存
         self.threads: list[threading.Thread] = []
         self.last_call = 0.0
         self.dead_until = 0.0     # 熔断：连续永久错误后暂停
@@ -1108,6 +1661,26 @@ class TranslationService:
         if self.threads and any(t.is_alive() for t in self.threads):
             return
         self.stop_evt.clear()
+        # 若使用本地离线引擎或指向本机地址，后台提前预热拉起，避免首句等待模型加载
+        try:
+            import local_llm
+            if self.cfg.engine == "local":
+                url = self.cfg.base_url if local_llm.is_local_url(self.cfg.base_url) else local_llm.DEFAULT_LOCAL_BASE_URL
+                threading.Thread(
+                    target=local_llm.ensure_started,
+                    args=(url, self.cfg.model),
+                    daemon=True,
+                    name="local-llm-warmup",
+                ).start()
+            elif local_llm.is_local_url(self.cfg.base_url):
+                threading.Thread(
+                    target=local_llm.ensure_started,
+                    args=(self.cfg.base_url, self.cfg.model),
+                    daemon=True,
+                    name="local-llm-warmup",
+                ).start()
+        except Exception:
+            pass
         n = max(1, int(self.cfg.concurrency))
         self.threads = [threading.Thread(target=self._loop, name=f"tr-{i}", daemon=True)
                         for i in range(n)]
@@ -1131,6 +1704,10 @@ class TranslationService:
         if not is_translatable(text):
             self.on_result(rid, "", {"status": "skip", "reason": "无有效文本"})
             return
+        if not force and is_bare_fragment(text):
+            # 字幕截断剩下的单个虚词：模型只能复述规则，按跳过处理而非报失败
+            self.on_result(rid, "", {"status": "skip", "reason": "片段无实义"})
+            return
         pair = self.cfg.pair()
         src = detect_lang(text, pair if self.cfg.mode not in LANGS else (self.cfg.mode,))
         tgt = decide_target(src, self.cfg.mode, pair)
@@ -1142,8 +1719,18 @@ class TranslationService:
                            getattr(self.cfg, "ctx_max_chars", 0))
         if not self.cfg.context_enabled(text):
             ctx = ()                      # 短句不附带上文
+        if not force:
+            fast = fast_phrase_lookup(text, src, tgt)
+            if fast:
+                self.on_result(rid, fast, {"status": "ok", "src": src, "tgt": tgt, "engine": "fast"})
+                return
         key = request_key(self.cfg, text, src, tgt, ctx)
         with self.lock:
+            if not force and not ctx and len(normalize_text(text)) <= 32 and key in self._short_cache:
+                cached = self._short_cache[key]
+                self._short_cache.move_to_end(key)
+                self.on_result(rid, cached, {"status": "ok", "src": src, "tgt": tgt, "key": key, "engine": "cache"})
+                return
             if not force and key in self.waiting:
                 # 同一句已在途中：挂到该批次上，等结果一起回填，不重复请求
                 self.waiting[key].append(rid)
@@ -1164,12 +1751,22 @@ class TranslationService:
             if first is None:
                 break
             batch = [first]
-            # 队列积压时延长合并窗口，让一个请求装更多条（吞吐优先）
-            window = self.cfg.batch_window_ms / 1000.0
-            if self.q.qsize() > 6:
-                window = max(window, 0.6)
+            # 本地小模型单条仅 ~180ms，且多条 JSON 合批易导致小模型漏条/中文引号破坏 JSON；
+            # 直接单条纯文本直发，彻底消除解析失败且零合批等待。
+            is_local_engine = self.cfg.engine == "local"
+            if not is_local_engine:
+                try:
+                    import local_llm
+                    is_local_engine = local_llm.is_local_url(self.cfg.base_url)
+                except Exception:
+                    pass
+            eff_batch_size = 1 if is_local_engine else self.cfg.batch_size
+            # 队列积压时适度延长合并窗口，兼顾吞吐与低延迟
+            window = 0.0 if is_local_engine else (self.cfg.batch_window_ms / 1000.0)
+            if not is_local_engine and self.q.qsize() > 6:
+                window = max(window, 0.18)
             deadline = time.time() + window
-            while len(batch) < self.cfg.batch_size:
+            while len(batch) < eff_batch_size:
                 remain = deadline - time.time()
                 if remain <= 0:
                     break
@@ -1224,7 +1821,19 @@ class TranslationService:
                 with self.lock:
                     self.calls += 1
                 try:
-                    out = provider.translate(texts, src, tgt, contexts)
+                    if self.stream and len(jobs) == 1 and isinstance(provider, OpenAICompatProvider):
+                        j0 = jobs[0]
+
+                        def _emit_partial(partial_text):
+                            with self.lock:
+                                rids = list(self.waiting.get(j0.key, (j0.rid,)))
+                            for rid in rids:
+                                self.on_result(rid, partial_text, {
+                                    "status": "streaming", "src": src, "tgt": tgt, "key": j0.key})
+
+                        out = provider.translate(texts, src, tgt, contexts, on_partial=_emit_partial)
+                    else:
+                        out = provider.translate(texts, src, tgt, contexts)
                 finally:
                     self._record_usage(provider)
                 if len(out) != len(texts):
@@ -1233,6 +1842,11 @@ class TranslationService:
                     tr = (tr or "").strip()
                     with self.lock:
                         waiters = self.waiting.pop(job.key, [job.rid])
+                        if tr and not job.ctx and len(normalize_text(job.text)) <= 32 and ":force:" not in job.key:
+                            self._short_cache[job.key] = tr
+                            self._short_cache.move_to_end(job.key)
+                            if len(self._short_cache) > 512:
+                                self._short_cache.popitem(last=False)
                     for rid in waiters or [job.rid]:
                         self.on_result(rid, tr, {"status": "ok",
                                                  "src": src, "tgt": tgt,

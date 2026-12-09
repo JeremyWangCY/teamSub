@@ -85,7 +85,7 @@ RESOURCE_DIR = _resource_dir()  # 只读资源（随 exe 打包）
 # 常量放在模块顶层（而不是 pyproject/打包元数据里），是为了让源码运行、
 # 冻结成 exe 两种方式读到的都是同一个值。
 APP_DISPLAY_NAME = "TeamSub"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.1"
 
 CAPTION_DIR = Path(os.environ.get("TEAMSUB_DATA_DIR", APP_DIR)) / "captions"
 
@@ -663,7 +663,7 @@ FINDERS = {"teams": _find_teams, "feishu": _find_feishu}
 class CaptionReader(threading.Thread):
     """后台线程：轮询当前会议模式的「实时字幕」组，把增量记录推到队列。"""
 
-    def __init__(self, out_q: queue.Queue, interval: float = 0.4,
+    def __init__(self, out_q: queue.Queue, interval: float = 0.25,
                  mode: str = "teams", merge_gap_ms: int = 1500):
         super().__init__(daemon=True)
         self.q = out_q
@@ -2360,6 +2360,21 @@ class App:
                         self.autosave(rec)
                 elif kind == "tr":
                     token, tr, meta = a
+                    st = meta.get("status")
+                    if st == "streaming":
+                        request = self.tr_requests.get(token)
+                        if request is None:
+                            continue
+                        rec, source = request
+                        rid = next((i for i in range(len(self.records) - 1, -1, -1)
+                                    if self.records[i] is rec), None)
+                        if (rid is not None and rec.get('_tr_request') == token
+                                and rec['text'] == source and tr):
+                            rec["tr"] = tr
+                            rec["tr_status"] = "ok"
+                            if not self.speaker_filter or rec["name"] == self.speaker_filter:
+                                self.draw_translation(rid, rec)
+                        continue
                     request = self.tr_requests.pop(token, None)
                     if request is None:
                         continue
@@ -2420,7 +2435,7 @@ class App:
         self._batching = False
         if self._batch_scroll and self.auto_scroll:
             self.scroll_bottom()
-        self.root.after(25 if not self.q.empty() else 120, self.pump)
+        self.root.after(20 if not self.q.empty() else 60, self.pump)
 
     # ---------------- 翻译调度 ----------------
     def _context_for(self, rid, n):
@@ -2571,16 +2586,22 @@ class App:
                         context=self._context_for(rid, self.tcfg.context_n), force=force)
 
     def _has_credentials(self):
-        return bool(self.tcfg.api_key.strip()) or self.tcfg.engine in ("deepl", "azure")
+        if bool(self.tcfg.api_key.strip()) or self.tcfg.engine in ("deepl", "azure"):
+            return True
+        try:
+            import local_llm
+            return local_llm.is_local_url(self.tcfg.base_url)
+        except Exception:
+            return False
 
     def start_translation(self, silent=False):
         if not TRANSLATOR_OK:
             self._notice("缺少 translator.py")
             return False
-        if self.tcfg.engine == "openai" and not self.tcfg.api_key.strip():
+        if self.tcfg.engine == "openai" and not self._has_credentials():
             self._notice("未配置 API，点右上「设置」")
             return False
-        self.svc = TranslationService(copy.deepcopy(self.tcfg), self._on_tr_result)
+        self.svc = TranslationService(copy.deepcopy(self.tcfg), self._on_tr_result, stream=True)
         self.svc.start()
         self.trans_on = True
         if hasattr(self, "sw_tr"):
@@ -3636,6 +3657,11 @@ class App:
             pass
         try:
             self._clear_session_stamp()   # 正常收尾：下次启动不再提示"未正常结束"
+        except Exception:
+            pass
+        try:
+            import local_llm
+            local_llm.stop()
         except Exception:
             pass
         log_note("退出流程完成（PID %d）" % os.getpid())

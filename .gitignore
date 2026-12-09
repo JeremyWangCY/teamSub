@@ -34,6 +34,11 @@ release-artifacts/
 *.pem
 *.key
 
+# ---- 模型权重与量化评测产物（体积大，不入库）----
+*.gguf
+.models-eval/
+portable/
+
 # ---- 截图与临时产物 ----
 *.png
 *.tmp

@@ -127,6 +127,13 @@ def build_nav(self, parent):
                                  on_blocked=self.on_mode_blocked,
                                  bg=UK.C.N100)
     self.mode_sw.pack(anchor="w")
+    self.btn_open_web = UK.Pill(
+        src_row, "打开网页端", self.open_teams_web,
+        kind="secondary", height=30, padx=10, bg=UK.C.N100,
+        font=(UK.FAMILY, 9), tooltip="启动防休眠 Teams 网页会议窗口（全屏遮挡不中断）",
+    )
+    if self.mode == "teams_web":
+        self.btn_open_web.pack(fill="x", pady=(8, 0))
 
     self.nav_buttons = {}
     font = (UK.FAMILY, 10)

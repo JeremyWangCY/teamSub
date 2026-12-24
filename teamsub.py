@@ -85,7 +85,7 @@ RESOURCE_DIR = _resource_dir()  # 只读资源（随 exe 打包）
 # 常量放在模块顶层（而不是 pyproject/打包元数据里），是为了让源码运行、
 # 冻结成 exe 两种方式读到的都是同一个值。
 APP_DISPLAY_NAME = "TeamSub"
-APP_VERSION = "0.4.1"
+APP_VERSION = "0.4.2"
 
 CAPTION_DIR = Path(os.environ.get("TEAMSUB_DATA_DIR", APP_DIR)) / "captions"
 
@@ -441,6 +441,92 @@ def _clean_teams_title(raw_title: str) -> str:
 
 _TEAMS_HINT = {"hwnd": 0, "ctrl": None, "win": None, "title": ""}
 _TEAMS_DIAG = {"reason": ""}
+_WAKE_COOLDOWN = {}  # hwnd -> last monotonic wake ts
+_TEAMS_WEB_PROC = None
+_TEAMS_WEB_URL = "https://teams.microsoft.com/v2/"
+
+
+def _find_chromium_exe() -> str:
+    """查找本机 Edge / Chrome 可执行文件，用于启动防休眠 Teams 网页独立窗。"""
+    import shutil
+    candidates = [
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / r"Microsoft\Edge\Application\msedge.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / r"Microsoft\Edge\Application\msedge.exe",
+        Path(os.environ.get("LocalAppData", "")) / r"Microsoft\Edge\Application\msedge.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / r"Google\Chrome\Application\chrome.exe",
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / r"Google\Chrome\Application\chrome.exe",
+        Path(os.environ.get("LocalAppData", "")) / r"Google\Chrome\Application\chrome.exe",
+    ]
+    for p in candidates:
+        try:
+            if p.is_file():
+                return str(p)
+        except OSError:
+            continue
+    for name in ("msedge.exe", "chrome.exe"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return ""
+
+
+def _find_existing_teams_web_hwnd() -> int:
+    """若已打开 Teams 网页端浏览器窗口，返回其 HWND。"""
+    try:
+        root = auto.GetRootControl()
+        for w in root.GetChildren():
+            try:
+                nm = clean(w.Name or "")
+                cls = w.ClassName or ""
+                if cls == "Chrome_WidgetWin_1" and not nm.startswith("TeamSub"):
+                    if "microsoft teams" in nm.lower() or re.search(r"\|\s*teams\b", nm, re.I):
+                        return int(getattr(w, "NativeWindowHandle", 0) or 0)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return 0
+
+
+def launch_teams_web_window(focus_existing: bool = True) -> tuple[bool, str]:
+    """启动防遮挡休眠的 Teams 网页端独立窗口（登录态持久保存在 web_profile）。"""
+    global _TEAMS_WEB_PROC
+    if _TEAMS_WEB_PROC is not None and _TEAMS_WEB_PROC.poll() is None:
+        if focus_existing:
+            hwnd = _find_existing_teams_web_hwnd()
+            if hwnd and os.name == "nt":
+                try:
+                    import ctypes
+                    u32 = ctypes.windll.user32
+                    if u32.IsIconic(hwnd):
+                        u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    u32.SetForegroundWindow(hwnd)
+                except Exception:
+                    pass
+        return True, "Teams 网页端窗口已打开"
+
+    exe = _find_chromium_exe()
+    if not exe:
+        return False, "未找到 Edge 或 Chrome 浏览器"
+    profile_dir = data_dir() / "web_profile"
+    try:
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        import subprocess
+        cmd = [
+            exe,
+            f"--user-data-dir={profile_dir}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-features=CalculateNativeWinOcclusion",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+            f"--app={_TEAMS_WEB_URL}",
+        ]
+        _TEAMS_WEB_PROC = subprocess.Popen(cmd)
+        return True, "已启动防休眠 Teams 网页端窗口"
+    except Exception as exc:
+        return False, f"启动网页端失败：{exc}"
 
 
 def _is_window_minimized(hwnd) -> bool:
@@ -449,6 +535,30 @@ def _is_window_minimized(hwnd) -> bool:
     try:
         import ctypes
         return bool(ctypes.windll.user32.IsIconic(int(hwnd)))
+    except Exception:
+        return False
+
+
+def _wake_minimized_browser(hwnd) -> bool:
+    """将最小化的 Teams 浏览器窗静默还原到底层（不抢焦点），保持 Chromium UIA 持续刷新。"""
+    if not hwnd or os.name != "nt" or not _is_window_minimized(hwnd):
+        return False
+    now = time.monotonic()
+    if now - _WAKE_COOLDOWN.get(int(hwnd), 0.0) < 1.5:
+        return False
+    _WAKE_COOLDOWN[int(hwnd)] = now
+    try:
+        import ctypes
+        u32 = ctypes.windll.user32
+        SW_SHOWNOACTIVATE = 4
+        HWND_BOTTOM = 1
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+        u32.ShowWindow(int(hwnd), SW_SHOWNOACTIVATE)
+        u32.SetWindowPos(int(hwnd), HWND_BOTTOM, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        return True
     except Exception:
         return False
 
@@ -481,8 +591,8 @@ def _has_teams_background_tab(win, max_depth: int = 8) -> bool:
     return found
 
 
-def _find_teams_docs(win, max_depth: int = 16):
-    """在浏览器窗口中定位 Teams 网页 DocumentControl；若被遮挡导致标题为空，退回无名 Document。"""
+def _find_teams_docs(win, max_depth: int = 20):
+    """在浏览器窗口中定位 Teams 网页 DocumentControl（穿透外层空名 WebView 包装节点）。"""
     named, unnamed = [], []
 
     def walk(node, depth):
@@ -493,9 +603,9 @@ def _find_teams_docs(win, max_depth: int = 16):
                 nm = clean(node.Name or "")
                 if "teams" in nm.lower():
                     named.append((node, nm))
-                elif not nm and len(unnamed) < 4:
+                    return
+                if not nm and len(unnamed) < 4:
                     unnamed.append((node, ""))
-                return
             for ch in node.GetChildren():
                 walk(ch, depth + 1)
         except Exception:
@@ -505,11 +615,11 @@ def _find_teams_docs(win, max_depth: int = 16):
     return named or unnamed
 
 
-def _find_teams():
-    """Teams 模式：同时支持 Teams 桌面端（TeamsWebView）与浏览器网页端（Chrome/Edge/ego 等）。
+def _find_teams(web_only: bool = False):
+    """Teams 模式：支持 Teams 桌面端（TeamsWebView）与浏览器网页端（Chrome/Edge/ego 等）。
 
+    web_only=True 时仅查找浏览器网页端窗口（供 teams_web 模式使用）。
     返回 (group, window, meeting_title)；没找到返回 (None, None, "")。
-    新增会议模式（如飞书）时按同签名加一个 _find_xxx，再登记进 FINDERS。
     """
     _TEAMS_DIAG["reason"] = ""
     try:
@@ -517,7 +627,10 @@ def _find_teams():
         if hit is not None:
             try:
                 if hit.Exists(0.1):
-                    return hit, _TEAMS_HINT.get("win"), _TEAMS_HINT.get("title") or ""
+                    win = _TEAMS_HINT.get("win")
+                    cls = (win.ClassName or "") if win is not None else ""
+                    if not web_only or cls != "TeamsWebView":
+                        return hit, win, _TEAMS_HINT.get("title") or ""
             except Exception:
                 pass
             _TEAMS_HINT["ctrl"] = None
@@ -531,7 +644,8 @@ def _find_teams():
                 nm = clean(w.Name or "")
                 cls = w.ClassName or ""
                 if cls == "TeamsWebView":
-                    desktop_cands.append((w, nm, True))
+                    if not web_only:
+                        desktop_cands.append((w, nm, True))
                 elif "microsoft teams" in nm.lower() or re.search(r"\|\s*teams\b", nm, re.I):
                     # 排除 TeamSub 自己的窗口
                     if nm.startswith("TeamSub"):
@@ -545,6 +659,11 @@ def _find_teams():
         # 桌面端优先，其次浏览器网页端
         minimized_web = False
         for w, win_nm, is_desktop in desktop_cands + web_cands:
+            hwnd = getattr(w, "NativeWindowHandle", 0) or 0
+            if not is_desktop and _is_window_minimized(hwnd):
+                # 最小化时 Chromium 会暂停 UIA 刷新：静默还原到最底层（不抢焦点）即可续抓
+                if _wake_minimized_browser(hwnd):
+                    time.sleep(0.25)
             search_roots = [(w, win_nm, 40)]
             if not is_desktop:
                 # 网页端优先在 Teams 网页的 DocumentControl 内查找（更快且直接拿到干净标题）
@@ -555,10 +674,10 @@ def _find_teams():
                 for gname in GROUP_NAMES:
                     try:
                         g = scope.GroupControl(Name=gname, searchDepth=depth)
-                        if g.Exists(0.15):
+                        if g.Exists(0.25):
                             clean_title = _clean_teams_title(title_src)
                             _TEAMS_HINT.update(
-                                hwnd=getattr(w, "NativeWindowHandle", 0) or 0,
+                                hwnd=hwnd,
                                 ctrl=g,
                                 win=w,
                                 title=clean_title,
@@ -566,7 +685,7 @@ def _find_teams():
                             return g, w, clean_title
                     except Exception:
                         continue
-            if not is_desktop and _is_window_minimized(getattr(w, "NativeWindowHandle", 0)):
+            if not is_desktop and _is_window_minimized(hwnd):
                 minimized_web = True
 
         if minimized_web:
@@ -579,6 +698,10 @@ def _find_teams():
     except Exception:
         pass
     return None, None, ""
+
+
+def _find_teams_web():
+    return _find_teams(web_only=True)
 
 
 def _is_caption_label(ct: str, cls: str) -> bool:
@@ -785,7 +908,7 @@ def _find_feishu():
 
 
 # 模式 key → 窗口发现函数。UI 的 modes.py 管「有哪些模式」，这里管「每种模式怎么找窗口」。
-FINDERS = {"teams": _find_teams, "feishu": _find_feishu}
+FINDERS = {"teams": _find_teams, "teams_web": _find_teams_web, "feishu": _find_feishu}
 
 
 class CaptionReader(threading.Thread):
@@ -840,7 +963,7 @@ class CaptionReader(threading.Thread):
     def sync_meeting_participants(self):
         """从 Teams 会议窗口的参与者列表学习参会人姓名（严格限时，不影响轮询速度）。"""
         win = getattr(self, "window", None)
-        if win is None or self.mode != "teams":
+        if win is None or self.mode not in ("teams", "teams_web"):
             return
         # 浏览器网页端跳过全窗深扫参与者列表，避免每 30s 阻塞 Chromium UIA 轮询
         try:
@@ -1418,13 +1541,19 @@ class CaptionReader(threading.Thread):
                     continue
                 if self.group is None:
                     if not self.discover():
-                        st = (_TEAMS_DIAG.get("reason") if self.mode == "teams" else "") or "no_group"
+                        st = (_TEAMS_DIAG.get("reason") if self.mode in ("teams", "teams_web") else "") or "no_group"
                         self.status = st
                         self._emit(("status", st, ""))
                         self.stop_evt.wait(1.2)
                         continue
                     self._emit(("meeting", self.meeting_title))
                     self.status = "ok"
+                if self.mode in ("teams", "teams_web") and self.window is not None:
+                    try:
+                        if (self.window.ClassName or "") != "TeamsWebView":
+                            _wake_minimized_browser(getattr(self.window, "NativeWindowHandle", 0))
+                    except Exception:
+                        pass
                 nodes = self.read_nodes() if self.mode != "feishu" else None
                 if self.mode == "feishu":
                     cur = self.read_feishu()
@@ -2106,6 +2235,7 @@ class App:
         except Exception:
             pass
         # 换模式 = 换采集源：旧线程停掉，按新模式的发现函数重启
+        _TEAMS_HINT["ctrl"] = None
         try:
             self.reader.stop()
         except Exception:
@@ -2122,9 +2252,23 @@ class App:
         self.lbl_stat.configure(text="")
         if hasattr(self, "mode_sw"):
             self.mode_sw.set(key)
+        btn_web = getattr(self, "btn_open_web", None)
+        if btn_web is not None and btn_web.winfo_exists():
+            if key == "teams_web":
+                if not btn_web.winfo_manager():
+                    btn_web.pack(fill="x", pady=(8, 0))
+            else:
+                btn_web.pack_forget()
         if not self.records:
             self.show_placeholder()
         self.flash(f"已切换到{m['name']}模式")
+        if key == "teams_web" and not _find_existing_teams_web_hwnd():
+            self.open_teams_web()
+
+    def open_teams_web(self):
+        """一键启动或唤起防休眠 Teams 网页端独立窗口。"""
+        ok, msg = launch_teams_web_window(focus_existing=True)
+        self.flash(msg)
 
     def on_mode_blocked(self, key):
         """点到未上线模式：只提示，不切换。"""

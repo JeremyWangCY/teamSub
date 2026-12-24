@@ -471,21 +471,38 @@ def _find_chromium_exe() -> str:
 
 
 def _find_existing_teams_web_hwnd() -> int:
-    """若已打开 Teams 网页端浏览器窗口，返回其 HWND。"""
+    """用纯 Win32 EnumWindows（毫秒级、不走 UIA/COM，绝不阻塞主线程）查找已开的 Teams 网页端窗口。"""
+    if os.name != "nt":
+        return 0
     try:
-        root = auto.GetRootControl()
-        for w in root.GetChildren():
-            try:
-                nm = clean(w.Name or "")
-                cls = w.ClassName or ""
-                if cls == "Chrome_WidgetWin_1" and not nm.startswith("TeamSub"):
-                    if "microsoft teams" in nm.lower() or re.search(r"\|\s*teams\b", nm, re.I):
-                        return int(getattr(w, "NativeWindowHandle", 0) or 0)
-            except Exception:
-                continue
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.windll.user32
+        found = []
+        cls_buf = ctypes.create_unicode_buffer(128)
+        txt_buf = ctypes.create_unicode_buffer(512)
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _cb(hwnd, _lp):
+            if not u32.IsWindowVisible(hwnd):
+                return True
+            u32.GetClassNameW(hwnd, cls_buf, 128)
+            if cls_buf.value != "Chrome_WidgetWin_1":
+                return True
+            if u32.GetWindowTextW(hwnd, txt_buf, 512) <= 0:
+                return True
+            nm = txt_buf.value.strip()
+            if nm.startswith("TeamSub"):
+                return True
+            if "microsoft teams" in nm.lower() or re.search(r"\|\s*teams\b", nm, re.I):
+                found.append(int(hwnd))
+                return False
+            return True
+
+        u32.EnumWindows(_cb, 0)
+        return found[0] if found else 0
     except Exception:
-        pass
-    return 0
+        return 0
 
 
 def launch_teams_web_window(focus_existing: bool = True) -> tuple[bool, str]:

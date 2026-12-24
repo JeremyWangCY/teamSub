@@ -212,33 +212,296 @@ def rename_meeting(app, session, saved):
                    lambda exc: app._notice('重命名失败：' + str(exc)))
 
 
+def _all_project_names(app, sessions=()):
+    """合并配置中的项目文件夹与磁盘历史会议中出现过的项目名（保序去重）。"""
+    names = []
+    for item in (getattr(app.tcfg, 'projects', None) or []):
+        s = str(item or '').strip()
+        if s and s not in names:
+            names.append(s)
+    cur = (getattr(app.tcfg, 'active_project', '') or '').strip()
+    if cur and cur not in names:
+        names.append(cur)
+    for s in sessions:
+        p = (getattr(s, 'project', '') or '').strip()
+        if p and p not in names:
+            names.append(p)
+    return names
+
+
+def _ask_project(app, initial='', sessions=(), title='移动到项目'):
+    """弹出紧凑选择器，返回选中的项目名（空串=未分组），取消返回 None。"""
+    root = app.root
+    win = tk.Toplevel(root)
+    win.withdraw()
+    win.title(title)
+    win.transient(root)
+    win.resizable(False, False)
+    win.configure(bg=UK.C.N50)
+    result = {'value': None}
+    body = tk.Frame(win, bg=UK.C.N50)
+    body.pack(fill='both', expand=True, padx=20, pady=(18, 16))
+
+    names = _all_project_names(app, sessions)
+    opts = ['未分组'] + names + ['+ 新建项目…']
+    cur = initial if initial in names else '未分组'
+
+    tk.Label(body, text='项目文件夹', bg=UK.C.N50, fg=UK.C.SUB, font=UK.F_SMALL, anchor='w').pack(anchor='w', pady=(0, 6))
+    sel = UK.SearchSelect(body, opts, value=cur, width=280, height=36, bg=UK.C.N50, font=UK.F_SMALL)
+    sel.pack(fill='x')
+
+    def on_pick(val):
+        if val != '+ 新建项目…':
+            return
+        raw = UK.ask_string(win, '新建项目文件夹')
+        if raw is None:
+            sel.set(cur)
+            return
+        try:
+            name = MR.validate_project(raw)
+        except ValueError as exc:
+            messagebox.showerror('新建项目', str(exc), parent=win)
+            sel.set(cur)
+            return
+        if not name:
+            sel.set(cur)
+            return
+        if name not in names:
+            names.append(name)
+            app.tcfg.projects = list(names)
+            try:
+                app.tcfg.save()
+            except OSError:
+                pass
+            import frontend_shell as FS
+            FS.refresh_project(app)
+        sel.options = ['未分组'] + names + ['+ 新建项目…']
+        sel.set(name)
+
+    sel.command = on_pick
+
+    row = tk.Frame(body, bg=UK.C.N50)
+    row.pack(fill='x', pady=(18, 0))
+
+    def ok(_=None):
+        v = sel.get()
+        if v == '+ 新建项目…':
+            return
+        result['value'] = '' if v == '未分组' else v
+        win.destroy()
+
+    def cancel(_=None):
+        win.destroy()
+
+    UK.Pill(row, '确定', ok, kind='primary', bg=UK.C.N50).pack(side='right')
+    UK.Pill(row, '取消', cancel, kind='secondary', bg=UK.C.N50).pack(side='right', padx=(0, 8))
+    win.bind('<Return>', ok)
+    win.bind('<Escape>', cancel)
+    win.protocol('WM_DELETE_WINDOW', cancel)
+    win.update_idletasks()
+    w = max(win.winfo_reqwidth(), UK.px(320))
+    h = max(win.winfo_reqheight(), UK.px(140))
+    x = root.winfo_rootx() + (root.winfo_width() - w) // 2
+    y = root.winfo_rooty() + (root.winfo_height() - h) // 3
+    win.geometry(f'{w}x{h}+{max(0, x)}+{max(0, y)}')
+    win.deiconify()
+    try:
+        win.grab_set()
+    except tk.TclError:
+        pass
+    root.wait_window(win)
+    return result['value']
+
+
 def open_history(app):
     from teamsub import CAPTION_DIR
+    # folder: '__all__' = 全部会议, '' = 未分组, 其他字符串 = 指定项目名
     state = {'all': [], 'visible': [], 'query': '', 'selected': set(),
-             'scroll': 0.0, 'loaded': False, 'errors': [],
+             'folder': '__all__', 'scroll': 0.0, 'loaded': False, 'errors': [],
              'note': ''}      # 一次性提示（删除结果等），刷新列表后会再显示一遍
     def build(parent):
         b = card(parent)
 
-        # 搜索 · 重命名 在左，计数/结果提示靠右，同一行
+        # 搜索在左，计数/结果提示靠右，同一行
         search_row = tk.Frame(b, bg=UK.C.N0)
         search_row.pack(fill='x', pady=(0, 12))
-        search = UK.SearchBox(search_row, width=360, placeholder='搜索标题、日期或文件名', bg=UK.C.N0)
+        search = UK.SearchBox(search_row, width=360, placeholder='搜索标题、项目、日期或文件名', bg=UK.C.N0)
         search.pack(side='left')
         status = tk.Label(search_row, text='正在读取本地记录…', bg=UK.C.N0, fg=UK.C.SUB,
-                          font=UK.F_SMALL, anchor='e', justify='right', wraplength=300)
+                          font=UK.F_SMALL, anchor='e', justify='right', wraplength=320)
         status.pack(side='right')
         if state['query']:
             search._ph = False
             search.entry.configure(fg=UK.C.TEXT)
             search.var.set(state['query'])
-        frame = tk.Frame(b, bg=UK.C.N0)
-        frame.pack(fill='both',expand=True)
+
+        split = tk.Frame(b, bg=UK.C.N0)
+        split.pack(fill='both', expand=True)
+
+        # 左侧：项目文件夹栏
+        folder_col = tk.Frame(split, bg=UK.C.N0, width=184)
+        folder_col.pack(side='left', fill='y', padx=(0, 12))
+        folder_col.pack_propagate(False)
+        tk.Frame(split, bg=UK.C.LINE, width=1).pack(side='left', fill='y', padx=(0, 12))
+
+        f_head = tk.Frame(folder_col, bg=UK.C.N0)
+        f_head.pack(fill='x', pady=(0, 8))
+        tk.Label(f_head, text='项目文件夹', bg=UK.C.N0, fg=UK.C.SUB, font=UK.F_SMALL).pack(side='left')
+
+        f_ops = tk.Frame(folder_col, bg=UK.C.N0)
+        f_ops.pack(side='bottom', fill='x', pady=(8, 0))
+        f_list = tk.Frame(folder_col, bg=UK.C.N0)
+        f_list.pack(fill='both', expand=True)
+
+        frame = tk.Frame(split, bg=UK.C.N0)
+        frame.pack(side='left', fill='both', expand=True)
         # 两行式列表：标题一行，时间/条数/时长一行，文件尾号靠右；可多选。
         listing = UK.RowList(frame, bg=UK.C.N0)
         sb = UK.ThinScroll(frame, listing, bg=UK.C.N0)
         sb.pack(side='right', fill='y', padx=(6, 0))
         listing.pack(side='left', fill='both', expand=True)
+
+        def create_folder():
+            raw = UK.ask_string(app.root, '新建项目文件夹')
+            if raw is None:
+                return
+            try:
+                name = MR.validate_project(raw)
+            except ValueError as exc:
+                messagebox.showerror('新建项目', str(exc), parent=app.root)
+                return
+            if not name:
+                return
+            projects = _all_project_names(app, state['all'])
+            if name not in projects:
+                projects.append(name)
+                app.tcfg.projects = projects
+                try:
+                    app.tcfg.save()
+                except OSError:
+                    pass
+                import frontend_shell as FS
+                FS.refresh_project(app)
+            state['folder'] = name
+            render_folders()
+            filter_list()
+
+        UK.Pill(f_head, '新建', create_folder, kind='ghost', icon='plus', bg=UK.C.N0,
+                height=26, padx=6, font=UK.F_MINI).pack(side='right')
+
+        def rename_folder():
+            old = state['folder']
+            if old in ('__all__', ''):
+                return
+            raw = UK.ask_string(app.root, '重命名项目文件夹', initial=old)
+            if raw is None:
+                return
+            try:
+                new_name = MR.validate_project(raw)
+            except ValueError as exc:
+                messagebox.showerror('重命名项目', str(exc), parent=app.root)
+                return
+            if not new_name or new_name == old:
+                return
+            projects = [new_name if p == old else p for p in _all_project_names(app, state['all'])]
+            dedup = []
+            for p in projects:
+                if p not in dedup:
+                    dedup.append(p)
+            app.tcfg.projects = dedup
+            if getattr(app.tcfg, 'active_project', '') == old:
+                app.tcfg.active_project = new_name
+                if app.save_store is not None and hasattr(app.save_store, 'set_project'):
+                    app.save_store.set_project(new_name)
+            try:
+                app.tcfg.save()
+            except OSError:
+                pass
+            import frontend_shell as FS
+            FS.refresh_project(app)
+            state['folder'] = new_name
+
+            def done(_n):
+                if not b.winfo_exists():
+                    return
+                state['note'] = f'已重命名项目：{new_name}'
+                refresh()
+            app.background(lambda: MR.rename_project_in_sessions(CAPTION_DIR, old, new_name), done,
+                           lambda exc: app._notice('重命名项目失败：' + str(exc)))
+
+        def delete_folder():
+            old = state['folder']
+            if old in ('__all__', ''):
+                return
+            cnt = sum(1 for s in state['all'] if s.project == old)
+            msg = (f'删除项目文件夹「{old}」？\n\n'
+                   + (f'里面的 {cnt} 场会议不会被删除，会自动移回「未分组」。' if cnt else '该文件夹内暂无会议。'))
+            if not messagebox.askyesno('删除项目文件夹', msg, parent=app.root, default='no'):
+                return
+            app.tcfg.projects = [p for p in _all_project_names(app, state['all']) if p != old]
+            if getattr(app.tcfg, 'active_project', '') == old:
+                app.tcfg.active_project = ''
+                if app.save_store is not None and hasattr(app.save_store, 'set_project'):
+                    app.save_store.set_project('')
+            try:
+                app.tcfg.save()
+            except OSError:
+                pass
+            import frontend_shell as FS
+            FS.refresh_project(app)
+            state['folder'] = '__all__'
+
+            def done(_n):
+                if not b.winfo_exists():
+                    return
+                state['note'] = f'已删除项目「{old}」'
+                refresh()
+            app.background(lambda: MR.rename_project_in_sessions(CAPTION_DIR, old, ''), done,
+                           lambda exc: app._notice('删除项目失败：' + str(exc)))
+
+        def render_folders():
+            for w in f_list.winfo_children():
+                w.destroy()
+            for w in f_ops.winfo_children():
+                w.destroy()
+            names = _all_project_names(app, state['all'])
+            total = len(state['all'])
+            ungrouped = sum(1 for s in state['all'] if not s.project)
+            items = [('__all__', '全部会议', total), ('', '未分组', ungrouped)]
+            for nm in names:
+                items.append((nm, nm, sum(1 for s in state['all'] if s.project == nm)))
+
+            if state['folder'] not in [k for k, _, _ in items]:
+                state['folder'] = '__all__'
+
+            for key, label_txt, cnt in items:
+                active = (state['folder'] == key)
+                bg = UK.C.A100 if active else UK.C.N0
+                fg = UK.C.A600 if active else UK.C.TEXT
+                row_f = tk.Frame(f_list, bg=bg, padx=8, pady=6, cursor='hand2')
+                row_f.pack(fill='x', pady=1)
+                short_nm = UK.fit_text(label_txt, UK.F_SMALL, 128)
+                l_name = tk.Label(row_f, text=short_nm, bg=bg, fg=fg, font=UK.F_SMALL, anchor='w', cursor='hand2')
+                l_name.pack(side='left', fill='x', expand=True)
+                l_cnt = tk.Label(row_f, text=str(cnt), bg=bg, fg=UK.C.A600 if active else UK.C.T3,
+                                 font=UK.F_MINI, anchor='e', cursor='hand2')
+                l_cnt.pack(side='right')
+
+                def _pick(_e=None, k=key):
+                    state['folder'] = k
+                    state['scroll'] = 0.0
+                    render_folders()
+                    filter_list()
+
+                for w in (row_f, l_name, l_cnt):
+                    w.bind('<Button-1>', _pick)
+
+            if state['folder'] not in ('__all__', ''):
+                UK.Pill(f_ops, '改名', rename_folder, kind='ghost', bg=UK.C.N0,
+                        height=28, padx=8, font=UK.F_MINI).pack(side='left')
+                UK.Pill(f_ops, '删文件夹', delete_folder, kind='danger', bg=UK.C.N0,
+                        height=28, padx=8, font=UK.F_MINI).pack(side='right')
+
         def update_status():
             if not state['loaded']:
                 status.configure(text='正在读取本地记录…')
@@ -276,14 +539,23 @@ def open_history(app):
         def filter_list():
             query = search.value().casefold()
             state['query'] = search.value()
-            # 搜索词同时匹配显示用的时间：用户是照着列表上看到的日期去搜的。
-            state['visible'] = [s for s in state['all']
-                                if query in (s.title + s.started + s.path.name
+            folder = state['folder']
+            # 搜索词同时匹配显示用的时间与项目名：用户是照着列表上看到的信息去搜的。
+            pool = state['all']
+            if folder == '':
+                pool = [s for s in pool if not s.project]
+            elif folder != '__all__':
+                pool = [s for s in pool if s.project == folder]
+            state['visible'] = [s for s in pool
+                                if query in (s.title + s.project + s.started + s.path.name
                                              + s.started_label + s.duration_label).casefold()]
             state['selected'].intersection_update(str(s.path) for s in state['visible'])
             listing.delete(0,'end')
             for i, s in enumerate(state['visible']):
-                meta = [s.started_label, f'{s.count} 条']
+                meta = []
+                if folder == '__all__' and s.project:
+                    meta.append(f'[{s.project}]')
+                meta.extend([s.started_label, f'{s.count} 条'])
                 if s.duration_label:
                     meta.append(s.duration_label)
                 if s.legacy:
@@ -311,6 +583,7 @@ def open_history(app):
             state['all'] = sessions
             state['loaded'] = True
             state['errors'] = errors
+            render_folders()
             filter_list()
         def refresh():
             store = app.save_store
@@ -440,15 +713,56 @@ def open_history(app):
         app._sheet_footer.pack(side='bottom',fill='x',padx=24,pady=(8,12))
         row = tk.Frame(app._sheet_footer,bg=UK.C.N50)
         row.pack(fill='x')
+        def move_selected():
+            sessions = selected()
+            if not sessions:
+                status.configure(text='请先选择要移动项目的会议。')
+                return
+            initial = sessions[0].project if len(sessions) == 1 else ''
+            target = _ask_project(app, initial=initial, sessions=state['all'],
+                                  title=f'移动项目（{len(sessions)} 场）')
+            if target is None:
+                return
+            paths = [s.path for s in sessions]
+            # 若包含正在录制的会议，同步更新实时会话状态
+            if any(is_recording(s) for s in sessions):
+                app.tcfg.active_project = target
+                if target and target not in (app.tcfg.projects or []):
+                    app.tcfg.projects = list(app.tcfg.projects or []) + [target]
+                try:
+                    app.tcfg.save()
+                except OSError:
+                    pass
+                if app.save_store is not None and hasattr(app.save_store, 'set_project'):
+                    app.save_store.set_project(target)
+                import frontend_shell as FS
+                FS.refresh_project(app)
+
+            def done(res):
+                if not b.winfo_exists():
+                    return
+                moved, failed = res
+                dest = target or '未分组'
+                if failed and not moved:
+                    state['note'] = '移动失败：' + '；'.join(failed)[:200]
+                elif failed:
+                    state['note'] = f'已移至「{dest}」{moved} 场；失败 {len(failed)} 场'
+                else:
+                    state['note'] = f'已移至「{dest}」（{moved} 场）'
+                refresh()
+            app.background(lambda: MR.move_sessions_to_project(paths, target), done,
+                           lambda exc: app._notice('移动项目失败：' + str(exc)))
+
         # 1000px 最小窗口下整排要放得下：所有行操作统一收敛到底栏。
         for text, action, kind, icon in [('打开记录', 'view', 'tint', None),
                                          ('导出 / 合并', 'export', 'primary', 'export'),
                                          ('续接', 'resume', 'ghost', None)]:
-            UK.Pill(row, text, lambda a=action: read(a), kind=kind, icon=icon, padx=12).pack(side='left', padx=(0, 8))
+            UK.Pill(row, text, lambda a=action: read(a), kind=kind, icon=icon, padx=10).pack(side='left', padx=(0, 6))
+        UK.Pill(row, '移动项目', move_selected, kind='ghost', padx=10).pack(side='left', padx=(0, 6))
         UK.Pill(row, '重命名', rename_selected, kind='ghost', icon='edit',
-                padx=10, tooltip='F2').pack(side='left', padx=(0, 8))
+                padx=10, tooltip='F2').pack(side='left', padx=(0, 6))
         UK.Pill(row, '删除', do_delete, kind='danger', icon='trash', padx=10,
-                tooltip='移入系统回收站，可还原').pack(side='left', padx=(0, 8))
+                tooltip='移入系统回收站，可还原').pack(side='left', padx=(0, 6))
         def open_records_folder():
             try:
                 CAPTION_DIR.mkdir(parents=True, exist_ok=True)
@@ -606,6 +920,32 @@ def view_history(app, session, records):
                            command=lambda label: pick_display(label), bg=UK.C.N0)
         seg.pack(side='left', padx=12)
         seg.set({'both': 0, 'source': 1, 'translation': 2}.get(state['display'], 0))
+
+        cur_proj = {'value': getattr(session, 'project', '') or ''}
+        proj_btn = None
+        if MR.editable(session.path):
+            def change_detail_project():
+                target = _ask_project(app, initial=cur_proj['value'], title='更改会议所属项目')
+                if target is None or target == cur_proj['value']:
+                    return
+                def done(val):
+                    cur_proj['value'] = val
+                    if proj_btn is not None and proj_btn.winfo_exists():
+                        proj_btn.set_text(f"项目：{val or '未分组'}")
+                    if app.save_path and MT.job_key(app.save_path.with_suffix('.sqlite3')) == MT.job_key(session.path):
+                        app.tcfg.active_project = val
+                        try:
+                            app.tcfg.save()
+                        except OSError:
+                            pass
+                        import frontend_shell as FS
+                        FS.refresh_project(app)
+                    app.flash(f"已归入项目：{val or '未分组'}")
+                app.background(lambda: MR.set_session_project(session.path, target), done,
+                               lambda exc: app._notice('更改项目失败：' + str(exc)))
+            proj_btn = UK.Pill(bar, f"项目：{cur_proj['value'] or '未分组'}", change_detail_project,
+                               kind='secondary', bg=UK.C.N0, height=34, padx=10)
+            proj_btn.pack(side='left')
         readout = tk.Label(bar, text='', bg=UK.C.N0, fg=UK.C.T3, font=UK.F_MINI)
         readout.pack(side='right')
 

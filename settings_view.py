@@ -11,9 +11,9 @@ from translator import (all_topics, TOPICS, TranslationService,
                         format_topic_export, parse_topics_import)
 import translator as TR
 
-_ENGINE_TO_LABEL = {'openai': 'openai 兼容', 'deepl': 'DeepL', 'azure': 'Azure'}
+_ENGINE_TO_LABEL = {'local': '本地离线', 'openai': 'openai 兼容', 'deepl': 'DeepL', 'azure': 'Azure'}
 _LABEL_TO_ENGINE = {v: k for k, v in _ENGINE_TO_LABEL.items()}
-_ENGINE_OPTIONS = ['openai 兼容', 'DeepL', 'Azure']
+_ENGINE_OPTIONS = ['本地离线', 'openai 兼容', 'DeepL', 'Azure']
 
 
 def open_settings(self, page="服务"):
@@ -145,8 +145,129 @@ def open_settings(self, page="服务"):
         UK.Pill(reason_row, '检测支持', do_probe, kind='secondary', icon='probe', bg=W, height=36, padx=12,
                 tooltip='检测当前模型支持的思考强度参数').pack(side='left', padx=(10, 0))
 
+        # Row 4: 本地离线模型选择与一键下载 (仅 local)
+        local_box = tk.Frame(form, bg=W)
+        import local_llm as LLM
+        local_labels = {info['label']: key for key, info in LLM.LOCAL_MODELS.items()}
+        local_key_to_label = {key: info['label'] for key, info in LLM.LOCAL_MODELS.items()}
+        init_lkey = LLM.resolve_model_key(self.tcfg.model if self.tcfg.engine == 'local' else '')
+        local_top = tk.Frame(local_box, bg=W)
+        local_top.pack(fill='x', pady=(0, 8))
+        lab(local_top, '本地模型').pack(anchor='w', pady=(0, 4))
+        local_row = tk.Frame(local_top, bg=W)
+        local_row.pack(fill='x')
+        sel_local = UK.Select(local_row, list(local_labels), value=local_key_to_label[init_lkey],
+                              command=lambda _v: refresh_local_status(), bg=W, height=36, width=280)
+        sel_local.pack(side='left')
+
+        dl_state = {'busy': False, 'cancel': None}
+        lbl_local = tk.Label(local_box, text='', bg=W, fg=UK.C.SUB, font=UK.F_SMALL, anchor='w')
+        lbl_local.pack(fill='x', pady=(4, 0))
+
+        def current_local_key():
+            return local_labels.get(sel_local.get(), LLM.DEFAULT_MODEL_KEY)
+
+        def refresh_local_status():
+            if not lbl_local.winfo_exists():
+                return
+            st = LLM.model_status(current_local_key())
+            if dl_state['busy']:
+                btn_dl.set_text('取消下载')
+                btn_del.pack_forget()
+                return
+            if st['ready']:
+                lbl_local.configure(text=f"✓ 已就绪 · {st['size_mb']:.1f} MB（独显自动加速，无独显纯 CPU）", fg=UK.C.GREEN)
+                btn_dl.set_text('已下载')
+                if not btn_del.winfo_manager():
+                    btn_del.pack(side='left', padx=(8, 0))
+            else:
+                miss = []
+                if not st['server_ok']:
+                    miss.append('推理引擎 37MB')
+                if not st['model_ok']:
+                    miss.append(f"模型 {st['expected_mb']}MB")
+                lbl_local.configure(text='未下载（需下载 ' + ' + '.join(miss) + '，支持断点续传）', fg=UK.C.SUB)
+                btn_dl.set_text('下载模型')
+                btn_del.pack_forget()
+
+        def on_download_click():
+            if dl_state['busy']:
+                if dl_state['cancel']:
+                    dl_state['cancel'].set()
+                lbl_local.configure(text='正在取消…', fg=UK.C.SUB)
+                return
+            key = current_local_key()
+            if LLM.model_status(key)['ready']:
+                refresh_local_status()
+                return
+            dl_state['busy'] = True
+            cancel_evt = threading.Event()
+            dl_state['cancel'] = cancel_evt
+            refresh_local_status()
+            lbl_local.configure(text='正在连接下载源…', fg=UK.C.SUB)
+            last_ui = [0.0]
+
+            def on_prog(stage, done_b, total_b):
+                now = __import__('time').monotonic()
+                if now - last_ui[0] < 0.2 and done_b < total_b:
+                    return
+                last_ui[0] = now
+                label_s = '下载推理引擎' if stage == 'runtime' else '下载 Q4_K_M 模型'
+                if total_b > 0:
+                    pct = min(100.0, done_b * 100.0 / total_b)
+                    txt = f"{label_s} {pct:.1f}% ({done_b/1048576:.1f} / {total_b/1048576:.1f} MB)"
+                else:
+                    txt = f"{label_s} ({done_b/1048576:.1f} MB)"
+                self.q.put(('ui', (lambda t: lbl_local.winfo_exists() and lbl_local.configure(text=t, fg=UK.C.A600), txt)))
+
+            def finish(res):
+                ok_flag, msg = res
+                dl_state['busy'] = False
+                dl_state['cancel'] = None
+                if not lbl_local.winfo_exists():
+                    return
+                refresh_local_status()
+                if not ok_flag and msg:
+                    lbl_local.configure(text=msg, fg=UK.C.RED)
+                elif ok_flag:
+                    self.flash('本地模型已就绪，点「保存」即可启用')
+
+            def work():
+                try:
+                    LLM.download_model(key, on_progress=on_prog, cancel_evt=cancel_evt)
+                    self.q.put(('ui', (finish, (True, ''))))
+                except LLM.DownloadCancelled:
+                    self.q.put(('ui', (finish, (False, '已取消下载（已下进度已保留，可随时续传）'))))
+                except Exception as exc:
+                    self.q.put(('ui', (finish, (False, f'下载失败：{exc}'))))
+
+            threading.Thread(target=work, daemon=True, name='local-model-download').start()
+
+        def on_delete_local():
+            key = current_local_key()
+            if not messagebox.askyesno('删除本地模型', '确认删除本地模型文件以释放磁盘空间？', parent=self.root, default='no'):
+                return
+            LLM.delete_model(key)
+            refresh_local_status()
+            self.flash('已删除本地模型文件')
+
+        btn_dl = UK.Pill(local_row, '下载模型', on_download_click, kind='primary', bg=W, height=36, padx=14)
+        btn_dl.pack(side='left', padx=(10, 0))
+        btn_del = UK.Pill(local_row, '删除', on_delete_local, kind='danger', icon='trash', bg=W, height=36, padx=10)
+
         def sync_engine_fields():
             eng = _LABEL_TO_ENGINE.get(sel_engine.get(), 'openai')
+            if eng == 'local':
+                model_box.pack_forget()
+                base_box.grid_forget()
+                row_auth.grid_forget()
+                reason_box.grid_forget()
+                local_box.grid(row=1, column=0, columnspan=2, sticky='we', pady=(0, 8))
+                refresh_local_status()
+                return
+            local_box.grid_forget()
+            base_box.grid(row=1, column=0, columnspan=2, sticky='we', pady=(0, 12))
+            row_auth.grid(row=2, column=0, columnspan=2, sticky='we', pady=(0, 12))
             if eng == 'openai':
                 if not model_box.winfo_manager():
                     model_box.pack(side='left', fill='x', expand=True)
@@ -163,14 +284,29 @@ def open_settings(self, page="服务"):
         sync_engine_fields()
 
         def snapshot_profile():
+            eng = _LABEL_TO_ENGINE[sel_engine.get()]
+            if eng == 'local':
+                lkey = current_local_key()
+                profiles[active_profile['name']] = {
+                    'engine': 'local',
+                    'model': lkey,
+                    'base_url': LLM.DEFAULT_LOCAL_BASE_URL,
+                    'api_key': 'local',
+                    'azure_region': '',
+                }
+                return
             profiles[active_profile['name']] = {
-                'engine': _LABEL_TO_ENGINE[sel_engine.get()],
+                'engine': eng,
                 'model': e_model.get().strip(), 'base_url': e_base.get().strip(),
                 'api_key': e_key.get().strip(), 'azure_region': e_region.get().strip()}
 
         def show_profile(name):
             p = profiles[name]
-            sel_engine.set(_ENGINE_TO_LABEL.get(p.get('engine'), 'openai 兼容'))
+            eng = p.get('engine', 'openai')
+            sel_engine.set(_ENGINE_TO_LABEL.get(eng, 'openai 兼容'))
+            if eng == 'local':
+                lkey = LLM.resolve_model_key(p.get('model', ''))
+                sel_local.set(local_key_to_label[lkey])
             sync_engine_fields()
             for widget, key in ((e_model, 'model'), (e_base, 'base_url'),
                                 (e_key, 'api_key'), (e_region, 'azure_region')):
@@ -400,7 +536,7 @@ def open_settings(self, page="服务"):
         # ============================================================== 2. 参数（合并翻译 + 请求）
         params_page = pages[2]
         params_cols = tk.Frame(params_page, bg=W)
-        params_cols.pack(fill='both', expand=True)
+        params_cols.pack(fill='x')
         params_cols.columnconfigure(0, weight=1, uniform='pcol')
         params_cols.columnconfigure(1, weight=1, uniform='pcol')
 
@@ -454,6 +590,15 @@ def open_settings(self, page="服务"):
         extras['timeout_s'] = add_stepper(grid_req, '请求超时', self.tcfg.timeout_s, 1, 300, 5, 's', 2, 1)
         extras['max_retry'] = add_stepper(grid_req, '重试次数', self.tcfg.max_retry, 0, 10, 1, '次', 3, 0)
 
+        # 底部：悬浮窗字号（2 项）
+        float_sec = tk.Frame(params_page, bg=W)
+        float_sec.pack(fill='x', pady=(6, 0))
+        grid_float = param_section(float_sec, '悬浮窗')
+        extras['float_src_size'] = add_stepper(
+            grid_float, '原文字号', getattr(self.tcfg, 'float_src_size', 10), 8, 24, 1, 'pt', 0, 0)
+        extras['float_tr_size'] = add_stepper(
+            grid_float, '译文字号', getattr(self.tcfg, 'float_tr_size', 11), 8, 24, 1, 'pt', 0, 1)
+
         advanced = [('短句上下文阈值', 'ctx_min_len', 0, 10000),
                     ('上下文最大字符', 'ctx_max_chars', 0, 100000),
                     ('新句后等待 ms', 'supersede_grace_ms', 150, 60000),
@@ -462,7 +607,9 @@ def open_settings(self, page="服务"):
                     ('请求间隔 ms', 'min_interval_ms', 0, 60000),
                     ('请求超时 s', 'timeout_s', 1, 300),
                     ('重试次数', 'max_retry', 0, 10),
-                    ('碎句合并 ms', 'merge_gap_ms', 0, 10000)]
+                    ('碎句合并 ms', 'merge_gap_ms', 0, 10000),
+                    ('悬浮窗原文字号', 'float_src_size', 8, 24),
+                    ('悬浮窗译文字号', 'float_tr_size', 8, 24)]
 
         # ============================================================== 3. 用量
         usage_page = pages[3]
@@ -868,12 +1015,20 @@ def open_settings(self, page="服务"):
             for attr, value in extra_numbers.items():
                 setattr(self.tcfg, attr, value)
             self.tcfg.enabled = bool(sw_tr.get())
-            self.tcfg.engine = _LABEL_TO_ENGINE[sel_engine.get()]
-            self.tcfg.base_url = e_base.get().strip()
-            self.tcfg.reasoning = REASONING_LABELS.get(sel_reason.get(), 'off')
-            self.tcfg.model = e_model.get().strip()
-            self.tcfg.api_key = e_key.get().strip()
-            self.tcfg.azure_region = e_region.get().strip()
+            eng = _LABEL_TO_ENGINE[sel_engine.get()]
+            self.tcfg.engine = eng
+            if eng == 'local':
+                self.tcfg.model = current_local_key()
+                self.tcfg.base_url = LLM.DEFAULT_LOCAL_BASE_URL
+                self.tcfg.api_key = 'local'
+                self.tcfg.azure_region = ''
+                self.tcfg.reasoning = 'off'
+            else:
+                self.tcfg.base_url = e_base.get().strip()
+                self.tcfg.reasoning = REASONING_LABELS.get(sel_reason.get(), 'off')
+                self.tcfg.model = e_model.get().strip()
+                self.tcfg.api_key = e_key.get().strip()
+                self.tcfg.azure_region = e_region.get().strip()
             snapshot_profile()
             self.tcfg.engine_profiles = copy.deepcopy(profiles)
             self.tcfg.active_engine_profile = active_profile['name']
@@ -891,7 +1046,8 @@ def open_settings(self, page="服务"):
         test_state = {'seq': 0, 'tested': None}
 
         def service_values():
-            return (active_profile['name'], sel_engine.get(), e_model.get(),
+            return (active_profile['name'], sel_engine.get(),
+                    sel_local.get() if _LABEL_TO_ENGINE.get(sel_engine.get()) == 'local' else e_model.get(),
                     e_base.get(), e_key.get(), e_region.get())
 
         def check_test_result():
@@ -960,6 +1116,8 @@ def open_settings(self, page="服务"):
             import frontend_shell
             frontend_shell.refresh_topic(self)
             refresh_topic_state()
+            if getattr(self, "float_bar", None) is not None:
+                self.float_bar.apply_fonts()
             if old_mode != (self.tcfg.mode, self.tcfg.pair()):
                 for rec in self.records:
                     self._invalidate_translation(rec)

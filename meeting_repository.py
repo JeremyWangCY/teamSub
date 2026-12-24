@@ -32,6 +32,7 @@ class Session:
     count: int
     legacy: bool = False
     ended: str = ''          # 最后一条字幕的时间，只用来算时长；读不到就是空串
+    project: str = ''        # 所属项目文件夹（空串 = 未分组）
 
     @property
     def started_label(self):
@@ -111,16 +112,25 @@ def _last_stamp(db):
         return ''
 
 
+def _read_session_header(db):
+    cols = {row[1] for row in db.execute('PRAGMA table_info(session)')}
+    if 'project' in cols:
+        title, started, project = db.execute('SELECT title, started, project FROM session LIMIT 1').fetchone()
+        return title, started, (project or '').strip()
+    title, started = db.execute('SELECT title, started FROM session LIMIT 1').fetchone()
+    return title, started, ''
+
+
 def list_sessions(directory):
     sessions, errors = [], []
     directory = Path(directory)
     for path in sorted(directory.glob('*.sqlite3'), reverse=True):
         try:
             with closing(_connect(path)) as db:
-                title, started = db.execute('SELECT title, started FROM session LIMIT 1').fetchone()
+                title, started, project = _read_session_header(db)
                 count = db.execute('SELECT count(*) FROM captions').fetchone()[0]
                 ended = _last_stamp(db)
-            sessions.append(Session(path, title, started, count, ended=ended))
+            sessions.append(Session(path, title, started, count, ended=ended, project=project))
         except (sqlite3.Error, TypeError, ValueError) as exc:
             errors.append(f'{path.name}: {exc}')
     for path in sorted(directory.glob('*.md'), reverse=True):
@@ -263,6 +273,61 @@ def validate_title(title):
     if not title or len(title) > 120 or any(ord(c) < 32 for c in title):
         raise ValueError('会议名称须为 1–120 个字符，不能包含换行或控制字符。')
     return title
+
+
+def validate_project(project):
+    """校验项目文件夹名：空串表示未分组；非空须为 1–40 个字符，无控制字符。"""
+    name = (project or '').strip()
+    if not name:
+        return ''
+    if len(name) > 40 or any(ord(c) < 32 for c in name):
+        raise ValueError('项目名称须为 1–40 个字符，不能包含换行或控制字符。')
+    return name
+
+
+def set_session_project(path, project):
+    """修改单场会议所属项目文件夹，同步回写 SQLite 与 Markdown 投影。"""
+    project = validate_project(project)
+    if not editable(path):
+        raise PermissionError('旧版 Markdown 请先续接并另存为新版会议，再修改项目。')
+    db_path = Path(path).with_suffix('.sqlite3').resolve()
+    with closing(sqlite3.connect(db_path.as_uri() + '?mode=rw', uri=True, timeout=5)) as db:
+        cols = {row[1] for row in db.execute('PRAGMA table_info(session)')}
+        if 'project' not in cols:
+            db.execute("ALTER TABLE session ADD COLUMN project TEXT DEFAULT ''")
+        with db:
+            if db.execute('UPDATE session SET project = ?', (project,)).rowcount != 1:
+                raise ValueError('会议信息已变更，请刷新后重试。')
+    rewrite_markdown(path)
+    return project
+
+
+def move_sessions_to_project(paths, project):
+    """批量修改多场会议的所属项目，返回 (成功数, 失败原因列表)。"""
+    project = validate_project(project)
+    moved, failed = 0, []
+    for p in paths:
+        try:
+            set_session_project(p, project)
+            moved += 1
+        except Exception as exc:
+            failed.append(f'{Path(p).name}: {exc}')
+    return moved, failed
+
+
+def rename_project_in_sessions(directory, old_name, new_name):
+    """重命名或删除项目文件夹时，批量更新目录下归属该项目的会议（不删任何会议）。"""
+    old_name = (old_name or '').strip()
+    new_name = validate_project(new_name)
+    if not old_name or old_name == new_name:
+        return 0
+    sessions, _ = list_sessions(directory)
+    updated = 0
+    for s in sessions:
+        if s.project == old_name and editable(s.path):
+            set_session_project(s.path, new_name)
+            updated += 1
+    return updated
 
 
 def rename_session(path, title):

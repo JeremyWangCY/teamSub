@@ -620,6 +620,8 @@ class Config:
     float_prev: int = 1                     # 旧配置字段：悬浮窗现在固定滚动保留最近 40 条
     float_w: int = 460                      # 悬浮条宽度（可拖拽，记住上次尺寸）
     float_h: int = 0                        # 悬浮条高度；0 = 按内容自适应
+    float_src_size: int = 10                # 悬浮窗原文字号（pt）
+    float_tr_size: int = 11                 # 悬浮窗译文字号（pt）
     meeting_mode: str = "teams"             # 会议模式 key（见 modes.py）
     # ---- 语境与触发 ----
     topic: str = "general"                  # 当前主题 key
@@ -650,6 +652,8 @@ class Config:
     engine_profiles: dict = field(default_factory=dict)
     active_engine_profile: str = ""
     export_preferences: dict = field(default_factory=dict)
+    projects: list = field(default_factory=list)            # 历史会议项目文件夹列表
+    active_project: str = ""                                # 实时会议当前选中的项目（空串 = 未分组）
 
     @classmethod
     def load(cls) -> "Config":
@@ -1185,7 +1189,7 @@ class OpenAICompatProvider(Provider):
     """OpenAI /chat/completions 协议，覆盖 DeepSeek、Qwen、Kimi、GLM、OpenAI、Azure OpenAI 等。"""
     name = "openai"
 
-    def _sys_prompt(self, tgt, src=None, *, single: bool = False, terms=None, brief: bool = False):
+    def _sys_prompt(self, tgt, src=None, *, single: bool = False, terms=None, brief: bool = False, ctx=None):
         # 精简系统提示词：保留全部硬规则，去掉冗长解释以降低首字延迟与 token 开销。
         lang = LANGS.get(tgt, LANGS["en"])
         src_hint = f"，原文多为{LANG_NAME[src]}，他语同译" if (src in LANGS and src != tgt) else ""
@@ -1195,9 +1199,9 @@ class OpenAICompatProvider(Provider):
             base = f"译为{lang['name']}（{lang['native']}）。只输出译文。"
         elif single:
             base = (
-                f"会议实时口译：译为{lang['name']}（{lang['native']}）{src_hint}。口吻：{lang['style']}\n"
+                f"会议实时口译：将用户消息直接译为{lang['name']}（{lang['native']}）{src_hint}。口吻：{lang['style']}\n"
                 "硬规则：数字、单位、型号、代号、缩写、人名、公司名原样保留不改写；"
-                "已是目标语原样返回；口语简短自然；只输出译文纯文本，不加引号、解释或说话人。"
+                "已是目标语原样返回；口语简短自然；只输出用户消息的译文纯文本，不加引号、解释或说话人。"
             )
         else:
             base = (
@@ -1214,11 +1218,17 @@ class OpenAICompatProvider(Provider):
         if pairs:
             body = "; ".join(f"{k}={v}" for k, v in pairs)
             base += "\n术语（优先采用）：" + body
-        ctx_n = max(0, int(getattr(self.cfg, "context_n", 0) or 0))
-        if ctx_n > 0 and not brief:
-            if single:
-                base += "\n[前文]仅供参考消歧，只译[待译]。"
-            else:
+        if single:
+            if ctx and not brief:
+                # 单条模式将前文放在 system 而非 user，并剥离说话人前缀，
+                # 防止专用翻译小模型（如 Hy-MT2-1.8B）把前文和说话人一起翻译进译文。
+                clean_ctx = [re.sub(r"^[^:：]{1,60}[:：]\s*", "", c or "").strip() for c in ctx]
+                clean_ctx = [c for c in clean_ctx if c]
+                if clean_ctx:
+                    base += "\n前文参考（仅消歧，勿翻译）：\n" + "\n".join(clean_ctx)
+        else:
+            ctx_n = max(0, int(getattr(self.cfg, "context_n", 0) or 0))
+            if ctx_n > 0 and not brief:
                 base += "\nctx 为前文参考，仅用于消歧，勿翻译或输出说话人。"
         return base
 
@@ -1239,12 +1249,12 @@ class OpenAICompatProvider(Provider):
         all_pairs = self.cfg.glossary_pairs()
         terms = all_pairs if _supports_prefix_cache(base) else _filter_glossary(all_pairs, texts, contexts)
         single = len(texts) == 1
+        single_ctx = None
         if single:
             ctx = contexts[0] if contexts and contexts[0] else None
             if ctx:
-                user_content = "[前文]\n" + "\n".join(ctx) + "\n[待译]\n" + texts[0]
-            else:
-                user_content = texts[0]
+                single_ctx = list(ctx)[-2:]
+            user_content = texts[0]
         else:
             items = []
             for i, t in enumerate(texts):
@@ -1256,7 +1266,8 @@ class OpenAICompatProvider(Provider):
             user_content = json.dumps({"items": items}, ensure_ascii=False)
 
         sys_text = self._sys_prompt(tgt, src, single=single, terms=terms,
-                                    brief=single and is_terse_utterance(texts[0]))
+                                    brief=single and is_terse_utterance(texts[0]),
+                                    ctx=single_ctx)
         payload = {
             "model": self.cfg.model,
             "temperature": 0,

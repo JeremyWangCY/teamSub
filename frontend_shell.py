@@ -67,6 +67,29 @@ def refresh_topic(self):
                         self._translation_topic_name())
     select._paint()
 
+
+def project_options(tcfg):
+    """实时会议项目选择器选项：未分组 + 已建项目 + 新建入口。"""
+    names = []
+    for item in (getattr(tcfg, "projects", None) or []):
+        s = str(item or "").strip()
+        if s and s not in names:
+            names.append(s)
+    cur = (getattr(tcfg, "active_project", "") or "").strip()
+    if cur and cur not in names:
+        names.append(cur)
+    return ["未分组"] + names + ["+ 新建项目…"]
+
+
+def refresh_project(self):
+    select = getattr(self, "project_select", None)
+    if select is None or not select.winfo_exists():
+        return
+    select.options = project_options(self.tcfg)
+    cur = (getattr(self.tcfg, "active_project", "") or "").strip()
+    select.value = cur if cur else "未分组"
+    select._paint()
+
 NAV = [("实时会议", "live", "show_live", "Ctrl+1"),
        ("历史会议", "history", "open_history", "Ctrl+2"),
        ("设置", "settings", "open_settings", "Ctrl+,")]
@@ -247,10 +270,10 @@ def build(self):
     self.lbl_tr.bind("<Button-1>", lambda _e: self.sw_tr.toggle())
     UK.Tooltip(self.sw_tr, "开启或关闭实时翻译")
 
-    # ---------- 检索 + 主题 + 翻译方向 ----------
+    # ---------- 检索 + 项目 + 主题 + 翻译方向 ----------
     bar = tk.Frame(r, bg=UK.C.N50)
     bar.pack(fill="x", padx=20, pady=(0, 10))
-    self.search = UK.SearchBox(bar, width=204, placeholder="搜索字幕或发言人",
+    self.search = UK.SearchBox(bar, width=168, placeholder="搜索字幕或发言人",
                                on_change=self.apply_search, bg=UK.C.N50)
     self.search.pack(side="left")
     self.seg = UK.DirectionPicker(bar, lang_names(), self.tcfg.mode, tcfg_pair(self.tcfg),
@@ -258,13 +281,22 @@ def build(self):
                                   **lang_hints())
     self.seg.pack(side="right")
 
+    proj_slot = tk.Frame(bar, bg=UK.C.N50)
+    proj_slot.pack(side="left", padx=(10, 0))
+    tk.Label(proj_slot, text="项目", font=UK.F_MINI, bg=UK.C.N50,
+             fg=UK.C.SUB).pack(side="left", padx=(0, 6))
+    self.project_select = UK.SearchSelect(proj_slot, [], command=self.on_project_pick, pop_w=200,
+                                          height=36, width=124, bg=UK.C.N50, font=UK.F_SMALL)
+    self.project_select.pack(side="left")
+    refresh_project(self)
+
     # 常驻上下文只读取已保存的配置，浏览设置草稿不会改变这里。
     topic_slot = tk.Frame(bar, bg=UK.C.N50)
-    topic_slot.pack(side="left", padx=(12, 10))
+    topic_slot.pack(side="left", padx=(10, 8))
     tk.Label(topic_slot, text="主题", font=UK.F_MINI, bg=UK.C.N50,
              fg=UK.C.SUB).pack(side="left", padx=(0, 6))
     self.topic_select = UK.SearchSelect(topic_slot, [], command=self.on_topic_pick, pop_w=220,
-                                   height=36, width=152, bg=UK.C.N50, font=UK.F_SMALL)
+                                   height=36, width=136, bg=UK.C.N50, font=UK.F_SMALL)
     self.topic_select.pack(side="left")
     refresh_topic(self)
 

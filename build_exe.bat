@@ -26,6 +26,7 @@ if errorlevel 1 (
     --collect-all uiautomation ^
     --collect-submodules comtypes ^
     --hidden-import comtypes.stream ^
+    --hidden-import local_llm ^
     --exclude-module pytest ^
     --exclude-module unittest ^
     teamsub.py

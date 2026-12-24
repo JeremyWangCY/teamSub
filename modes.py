@@ -23,7 +23,7 @@ MODES = [
         "key": "teams",
         "name": "Teams 会议",
         "short": "Teams",
-        "desc": "Microsoft Teams 实时字幕",
+        "desc": "Microsoft Teams 桌面端 / 网页端实时字幕",
         "dot": "#4A67F6",
         "dot_dark": "#6E87FF",
         "hint": "Teams：更多 → 语言和语音 → 打开实时字幕",

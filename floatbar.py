@@ -98,9 +98,7 @@ class FloatBar:
         self.content = tk.Frame(self.content_canvas, bg=UK.C.FLOAT_BG)
         self.content.columnconfigure(0, weight=1)
         self._content_window = self.content_canvas.create_window(0, 0, anchor="nw", window=self.content)
-        size = getattr(app, "reading_size", 12)
-        self._font_src = (UK.FAMILY, size)
-        self._font_tr = (UK.FAMILY, size + 1, "normal" if UK.theme() == "dark" else "bold")
+        self._font_src, self._font_tr = self._resolve_fonts()
         self._wrap_px = 0
         self._entries = []          # 每条字幕一组控件，旧 → 新
         self._follow = True         # 停在底部时新句自动滚入；用户往上翻就不打扰
@@ -157,6 +155,28 @@ class FloatBar:
         wd.bind("<ButtonRelease-1>", self._release)
         wd.bind("<Double-Button-1>", lambda e: self.back_to_main())
 
+    def _resolve_fonts(self):
+        cfg = getattr(self.app, "tcfg", None)
+        src_size = max(8, min(24, int(getattr(cfg, "float_src_size", 10) or 10)))
+        tr_size = max(8, min(24, int(getattr(cfg, "float_tr_size", 11) or 11)))
+        return (
+            (UK.FAMILY, src_size),
+            (UK.FAMILY, tr_size, "normal" if UK.theme() == "dark" else "bold"),
+        )
+
+    def apply_fonts(self):
+        """设置页修改悬浮窗字号后实时更新，无需重建窗口。"""
+        self._font_src, self._font_tr = self._resolve_fonts()
+        try:
+            self.lbl_empty.configure(font=self._font_src)
+            for entry in self._entries:
+                entry["src"].configure(font=self._font_src)
+                entry["tr"].configure(font=self._font_tr)
+                self._wrap_entry(entry)
+            self._fit()
+        except tk.TclError:
+            pass
+
     def sync(self, rec, history=()):
         """灌入最新一条与之前的若干条：逐条增量更新，旧句不清空。"""
         records = [r for r in list(history)[-(KEEP - 1):] if (r.get("text") or "").strip()]
@@ -179,7 +199,7 @@ class FloatBar:
         for row, r in enumerate(records):
             entry = keyed.get(wanted[row]) or self._new_entry(wanted[row])
             self._fill_entry(entry, r, latest=row == len(records) - 1)
-            entry["frame"].grid(row=row, column=0, sticky="we", pady=(0, 10))
+            entry["frame"].grid(row=row, column=0, sticky="we", pady=(0, 7))
             entries.append(entry)
         self._entries = entries
         if entries:

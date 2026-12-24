@@ -85,7 +85,7 @@ RESOURCE_DIR = _resource_dir()  # 只读资源（随 exe 打包）
 # 常量放在模块顶层（而不是 pyproject/打包元数据里），是为了让源码运行、
 # 冻结成 exe 两种方式读到的都是同一个值。
 APP_DISPLAY_NAME = "TeamSub"
-APP_VERSION = "0.3.1"
+APP_VERSION = "0.4.1"
 
 CAPTION_DIR = Path(os.environ.get("TEAMSUB_DATA_DIR", APP_DIR)) / "captions"
 
@@ -260,12 +260,15 @@ def install_crash_log(win=None):
         win.report_callback_exception = \
             lambda et, ev, tb: log_exception(et, ev, tb, "Tk 回调异常")
 
-GROUP_NAMES = ["实时字幕", "实时辅助字幕", "Live captions", "字幕"]
+GROUP_NAMES = ["实时字幕", "实时辅助字幕", "Live captions", "Live Captions", "Closed captions", "字幕"]
 UI_NOISE = re.compile(
     r"^(提供实时辅助字幕反馈|隐藏实时字幕|实时字幕，|字幕设置|显示字幕|"
     r"打开实时字幕|翻译为|关闭原文|中号字体|展开字幕|收起字幕|"
     r"(?:实时)?字幕将以.*显示[。.]?$|Captions will be shown in.*\.$|"
-    r"Live captions will be shown in.*\.$)"
+    r"Live captions will be shown in.*\.$|"
+    r"Give live captions feedback.*|Hide live captions|Live Caption,.*|"
+    r"Caption settings|Show captions|Turn on live captions)$",
+    re.I,
 )
 NAME_HINT = re.compile(
     r"(\([A-ZĐ0-9][A-ZĐ0-9\-]{2,}\)\s*$)"
@@ -420,34 +423,159 @@ def shorten(s: str, n: int = 20) -> str:
 # ----------------------------------------------------------------------------
 # 采集引擎：UIA 轮询 + 增量对齐
 # ----------------------------------------------------------------------------
+def _clean_teams_title(raw_title: str) -> str:
+    """清洗 Teams 桌面端与网页端窗口标题，去掉浏览器后缀与 Microsoft Teams 尾缀。"""
+    title = clean(raw_title)
+    # 先剥离常见浏览器/Chromium 宿主后缀（如 " - Microsoft Edge"、" - Google Chrome"、" - ego"）
+    title = re.sub(
+        r"\s*[-–—]\s*(?:Microsoft\s*Edge|Google\s*Chrome|Chromium|Brave|Arc|Opera|Vivaldi|Mozilla\s*Firefox|ego)\s*$",
+        "",
+        title,
+        flags=re.I,
+    ).strip()
+    # Edge 多配置文件标题常带 " - 个人 - Microsoft Edge" / " - Work"
+    title = re.sub(r"\s*\|\s*Microsoft\s*Teams(?:\s*[-–—].*)?$", "", title, flags=re.I).strip()
+    title = re.sub(r"\s*\|\s*Teams\s*$", "", title, flags=re.I).strip()
+    return title
+
+
+_TEAMS_HINT = {"hwnd": 0, "ctrl": None, "win": None, "title": ""}
+_TEAMS_DIAG = {"reason": ""}
+
+
+def _is_window_minimized(hwnd) -> bool:
+    if not hwnd or os.name != "nt":
+        return False
+    try:
+        import ctypes
+        return bool(ctypes.windll.user32.IsIconic(int(hwnd)))
+    except Exception:
+        return False
+
+
+def _has_teams_background_tab(win, max_depth: int = 8) -> bool:
+    """检查浏览器标签栏里是否存在处于后台的 Teams 标签页。"""
+    found = False
+
+    def walk(node, depth):
+        nonlocal found
+        if found or depth > max_depth:
+            return
+        try:
+            ct = node.ControlTypeName
+            if ct == "TabItemControl":
+                nm = clean(node.Name or "")
+                if "microsoft teams" in nm.lower() or re.search(r"\|\s*teams\b", nm, re.I):
+                    found = True
+                return
+            if ct == "DocumentControl":
+                return
+            for ch in node.GetChildren():
+                walk(ch, depth + 1)
+                if found:
+                    return
+        except Exception:
+            pass
+
+    walk(win, 0)
+    return found
+
+
+def _find_teams_docs(win, max_depth: int = 16):
+    """在浏览器窗口中定位 Teams 网页 DocumentControl；若被遮挡导致标题为空，退回无名 Document。"""
+    named, unnamed = [], []
+
+    def walk(node, depth):
+        if depth > max_depth or len(named) >= 6:
+            return
+        try:
+            if node.ControlTypeName == "DocumentControl":
+                nm = clean(node.Name or "")
+                if "teams" in nm.lower():
+                    named.append((node, nm))
+                elif not nm and len(unnamed) < 4:
+                    unnamed.append((node, ""))
+                return
+            for ch in node.GetChildren():
+                walk(ch, depth + 1)
+        except Exception:
+            pass
+
+    walk(win, 0)
+    return named or unnamed
+
+
 def _find_teams():
-    """Teams 模式：找 TeamsWebView / 标题含 Microsoft Teams 的窗口 + 实时字幕组。
+    """Teams 模式：同时支持 Teams 桌面端（TeamsWebView）与浏览器网页端（Chrome/Edge/ego 等）。
 
     返回 (group, window, meeting_title)；没找到返回 (None, None, "")。
     新增会议模式（如飞书）时按同签名加一个 _find_xxx，再登记进 FINDERS。
     """
+    _TEAMS_DIAG["reason"] = ""
     try:
+        hit = _TEAMS_HINT.get("ctrl")
+        if hit is not None:
+            try:
+                if hit.Exists(0.1):
+                    return hit, _TEAMS_HINT.get("win"), _TEAMS_HINT.get("title") or ""
+            except Exception:
+                pass
+            _TEAMS_HINT["ctrl"] = None
+
         root = auto.GetRootControl()
-        cands = []
+        desktop_cands = []
+        web_cands = []
+        browser_wins = []
         for w in root.GetChildren():
             try:
-                nm = w.Name or ""
+                nm = clean(w.Name or "")
                 cls = w.ClassName or ""
-                if cls == "TeamsWebView" or "Microsoft Teams" in nm:
-                    cands.append(w)
+                if cls == "TeamsWebView":
+                    desktop_cands.append((w, nm, True))
+                elif "microsoft teams" in nm.lower() or re.search(r"\|\s*teams\b", nm, re.I):
+                    # 排除 TeamSub 自己的窗口
+                    if nm.startswith("TeamSub"):
+                        continue
+                    web_cands.append((w, nm, False))
+                elif cls == "Chrome_WidgetWin_1" and not nm.startswith("TeamSub"):
+                    browser_wins.append(w)
             except Exception:
                 continue
-        for w in cands:
-            for gname in GROUP_NAMES:
-                try:
-                    g = w.GroupControl(Name=gname, searchDepth=40)
-                    if g.Exists(0.15):
-                        title = clean(w.Name)
-                        title = re.sub(r"\s*\|\s*Microsoft\s*Teams\s*$", "",
-                                       title, flags=re.I).strip()
-                        return g, w, title
-                except Exception:
-                    continue
+
+        # 桌面端优先，其次浏览器网页端
+        minimized_web = False
+        for w, win_nm, is_desktop in desktop_cands + web_cands:
+            search_roots = [(w, win_nm, 40)]
+            if not is_desktop:
+                # 网页端优先在 Teams 网页的 DocumentControl 内查找（更快且直接拿到干净标题）
+                docs = _find_teams_docs(w)
+                if docs:
+                    search_roots = [(doc, doc_nm or win_nm, 22) for doc, doc_nm in docs] + search_roots
+            for scope, title_src, depth in search_roots:
+                for gname in GROUP_NAMES:
+                    try:
+                        g = scope.GroupControl(Name=gname, searchDepth=depth)
+                        if g.Exists(0.15):
+                            clean_title = _clean_teams_title(title_src)
+                            _TEAMS_HINT.update(
+                                hwnd=getattr(w, "NativeWindowHandle", 0) or 0,
+                                ctrl=g,
+                                win=w,
+                                title=clean_title,
+                            )
+                            return g, w, clean_title
+                    except Exception:
+                        continue
+            if not is_desktop and _is_window_minimized(getattr(w, "NativeWindowHandle", 0)):
+                minimized_web = True
+
+        if minimized_web:
+            _TEAMS_DIAG["reason"] = "browser_minimized"
+        else:
+            for bw in browser_wins[:6]:
+                if _has_teams_background_tab(bw):
+                    _TEAMS_DIAG["reason"] = "browser_tab_hidden"
+                    break
     except Exception:
         pass
     return None, None, ""
@@ -713,6 +841,12 @@ class CaptionReader(threading.Thread):
         """从 Teams 会议窗口的参与者列表学习参会人姓名（严格限时，不影响轮询速度）。"""
         win = getattr(self, "window", None)
         if win is None or self.mode != "teams":
+            return
+        # 浏览器网页端跳过全窗深扫参与者列表，避免每 30s 阻塞 Chromium UIA 轮询
+        try:
+            if (win.ClassName or "") != "TeamsWebView":
+                return
+        except Exception:
             return
         now = time.monotonic()
         if now - getattr(self, "_roster_ts", 0.0) < 30.0:
@@ -1284,8 +1418,9 @@ class CaptionReader(threading.Thread):
                     continue
                 if self.group is None:
                     if not self.discover():
-                        self.status = "no_group"
-                        self._emit(("status", "no_group", ""))
+                        st = (_TEAMS_DIAG.get("reason") if self.mode == "teams" else "") or "no_group"
+                        self.status = st
+                        self._emit(("status", st, ""))
                         self.stop_evt.wait(1.2)
                         continue
                     self._emit(("meeting", self.meeting_title))
@@ -1309,6 +1444,7 @@ class CaptionReader(threading.Thread):
                 elif not nodes:
                     self.empty_streak += 1
                     if self.empty_streak >= 5:
+                        _TEAMS_HINT["ctrl"] = None
                         self.group = None      # 会议结束/面板重绘 -> 重新发现
                         self.empty_streak = 0
                     self._emit(("status", "idle", ""))
@@ -2518,12 +2654,22 @@ class App:
             self.status.set(*self._status_for(s))
             self.lbl_stat.configure(text="未连接")
             self.lbl_meeting.configure(text="未检测到字幕")
+        elif s == "browser_minimized":
+            self.status.set(*self._status_for(s))
+            self.lbl_stat.configure(text="浏览器已最小化")
+            self.lbl_meeting.configure(text="浏览器已最小化，还原窗口即可续抓")
+        elif s == "browser_tab_hidden":
+            self.status.set(*self._status_for(s))
+            self.lbl_stat.configure(text="标签页在后台")
+            self.lbl_meeting.configure(text="Teams 在后台标签页，切回或拖出独立窗口可续抓")
         elif s in ("idle", "error", "paused"):
             self.status.set(*self._status_for(s))
 
     def _status_for(self, s):
         return {"ok": ("已连接", UK.C.GREEN),
                 "no_group": ("等待会议", UK.C.AMBER),
+                "browser_minimized": ("浏览器已最小化", UK.C.AMBER),
+                "browser_tab_hidden": ("标签页在后台", UK.C.AMBER),
                 "idle": ("静默", UK.C.AMBER),
                 "error": ("读取异常", UK.C.RED),
                 "paused": ("已暂停", UK.C.T3)}.get(s, ("连接中", UK.C.T3))
@@ -2586,7 +2732,7 @@ class App:
                         context=self._context_for(rid, self.tcfg.context_n), force=force)
 
     def _has_credentials(self):
-        if bool(self.tcfg.api_key.strip()) or self.tcfg.engine in ("deepl", "azure"):
+        if bool(self.tcfg.api_key.strip()) or self.tcfg.engine in ("local", "deepl", "azure"):
             return True
         try:
             import local_llm
@@ -2744,6 +2890,48 @@ class App:
         if was_on:
             self.start_translation(silent=True)
         self.flash(f"已切换主题：{self._translation_topic_name()} · 新字幕按此主题翻译")
+
+    def on_project_pick(self, label):
+        """实时会议选择或新建项目文件夹；若当前已在录制则立即同步更新所属项目。"""
+        import frontend_shell
+        if label == "+ 新建项目…":
+            raw = UK.ask_string(self.root, "新建项目文件夹")
+            if raw is None:
+                frontend_shell.refresh_project(self)
+                return
+            try:
+                name = MR.validate_project(raw)
+            except ValueError as exc:
+                messagebox.showerror("新建项目", str(exc), parent=self.root)
+                frontend_shell.refresh_project(self)
+                return
+            if not name:
+                frontend_shell.refresh_project(self)
+                return
+            projects = list(getattr(self.tcfg, "projects", None) or [])
+            if name not in projects:
+                projects.append(name)
+            self.tcfg.projects = projects
+            selected = name
+        elif label == "未分组":
+            selected = ""
+        else:
+            selected = (label or "").strip()
+            projects = list(getattr(self.tcfg, "projects", None) or [])
+            if selected and selected not in projects:
+                projects.append(selected)
+                self.tcfg.projects = projects
+
+        self.tcfg.active_project = selected
+        try:
+            self.tcfg.save()
+        except OSError as exc:
+            self.flash(f"项目保存失败：{exc}")
+        if self.save_store is not None and hasattr(self.save_store, "set_project"):
+            self.save_store.set_project(selected)
+        frontend_shell.refresh_project(self)
+        frontend_shell.refresh_recent(self)
+        self.flash(f"当前项目：{selected or '未分组'}")
 
     def open_settings(self, page="服务"):
         import settings_view
@@ -3078,9 +3266,10 @@ class App:
             if self.save_store is None:
                 m = MD.get(self.mode) or {}
                 title = self.reader.meeting_title or m.get("name", "会议")
-                self.save_store = (AsyncCaptionStore(CAPTION_DIR, title,
+                cur_project = (getattr(self.tcfg, "active_project", "") or "").strip()
+                self.save_store = (AsyncCaptionStore(CAPTION_DIR, title, project=cur_project,
                     on_error=lambda exc: self.q.put(('save_error', str(exc)))) if getattr(self, '_async_storage', False)
-                    else CaptionStore(CAPTION_DIR, title))
+                    else CaptionStore(CAPTION_DIR, title, project=cur_project))
                 self.save_path = self.save_store.path
                 self.lbl_save.configure(text=f"已保存 · {self.save_path.stem[-12:]}")
             self.save_store.upsert(rec, self.name_of(rec), self.ts_of(rec))
@@ -3385,8 +3574,18 @@ class App:
                         self.autosave(r)
                 else:
                     self.save_store = AsyncCaptionStore(CAPTION_DIR, title, path=session.path,
+                        project=getattr(session, 'project', ''),
                         on_error=lambda exc: self.q.put(('save_error', str(exc))))
                     self.save_path = self.save_store.path
+                    if getattr(session, 'project', ''):
+                        self.tcfg.active_project = session.project
+                        if session.project not in (self.tcfg.projects or []):
+                            self.tcfg.projects = list(self.tcfg.projects or []) + [session.project]
+                        try:
+                            import frontend_shell
+                            frontend_shell.refresh_project(self)
+                        except Exception:
+                            pass
                 self.reader = CaptionReader(self.q, mode=self.mode,
                                   merge_gap_ms=self.tcfg.merge_gap_ms)
                 seed = copy.deepcopy(records)

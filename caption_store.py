@@ -19,31 +19,56 @@ _PROJECT_INTERVAL = 4.0
 
 
 class CaptionStore:
-    def __init__(self, directory, title, *, path=None, project_each=True):
+    def __init__(self, directory, title, *, path=None, project_each=True, project=''):
         self.project_each = project_each
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         safe = re.sub(r'[\\/:*?"<>|]', '_', title).strip(' .')[:60] or 'meeting'
         self.started = datetime.now().isoformat(timespec='seconds')
         self.title = title
+        self.project = (project or '').strip()
         stem = f"{datetime.now():%Y-%m-%d_%H%M%S}_{safe}_{uuid.uuid4().hex[:12]}"
         self.path = Path(path).with_suffix('.md') if path else directory / (stem + '.md')
         db_path = self.path.with_suffix('.sqlite3')
         if path and db_path.exists():
             self.db = sqlite3.connect(db_path)
             self._configure_db()
-            self.title, self.started = self.db.execute('SELECT title, started FROM session LIMIT 1').fetchone()
+            self._ensure_project_col()
+            self.title, self.started, self.project = self._read_session_meta()
             return
         db_path.touch(exist_ok=False)
         self.db = sqlite3.connect(db_path)
         self._configure_db()
         self.db.executescript('''
-            CREATE TABLE session(title TEXT, started TEXT);
+            CREATE TABLE session(title TEXT, started TEXT, project TEXT DEFAULT '');
             CREATE TABLE captions(seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL);
         ''')
-        self.db.execute('INSERT INTO session VALUES (?, ?)', (title, self.started))
+        self.db.execute('INSERT INTO session(title, started, project) VALUES (?, ?, ?)',
+                        (title, self.started, self.project))
         self.db.commit()
+
+    def _ensure_project_col(self):
+        cols = {row[1] for row in self.db.execute('PRAGMA table_info(session)')}
+        if 'project' not in cols:
+            self.db.execute("ALTER TABLE session ADD COLUMN project TEXT DEFAULT ''")
+            self.db.commit()
+
+    def _read_session_meta(self):
+        cols = {row[1] for row in self.db.execute('PRAGMA table_info(session)')}
+        if 'project' in cols:
+            row = self.db.execute('SELECT title, started, project FROM session LIMIT 1').fetchone()
+            return row[0], row[1], (row[2] or '')
+        row = self.db.execute('SELECT title, started FROM session LIMIT 1').fetchone()
+        return row[0], row[1], ''
+
+    def set_project(self, project):
+        self.project = (project or '').strip()
+        self._ensure_project_col()
+        with self.db:
+            self.db.execute('UPDATE session SET project = ?', (self.project,))
+        if self.project_each:
+            self.write_markdown()
 
     def _configure_db(self):
         # WAL + NORMAL 同步：避免每次 commit 反复创建/删除 rollback journal 并双次 fsync，
@@ -76,9 +101,12 @@ class CaptionStore:
             self.write_markdown()
 
     def write_markdown(self):
-        # 历史列表可修改正在记录的会议名称，投影始终读取数据库中的最新名称。
-        self.title, self.started = self.db.execute('SELECT title, started FROM session LIMIT 1').fetchone()
-        lines = [f'# {self.title} · 自动保存', '', f'开始时间：{self.started}', '']
+        # 历史列表可修改正在记录的会议名称与项目，投影始终读取数据库中的最新元数据。
+        self.title, self.started, self.project = self._read_session_meta()
+        lines = [f'# {self.title} · 自动保存', '', f'开始时间：{self.started}']
+        if self.project:
+            lines.append(f'项目：{self.project}')
+        lines.append('')
         for (raw,) in self.db.execute('SELECT payload FROM captions ORDER BY seq'):
             rec = json.loads(raw)
             lines.append(f"- **[{rec['display_time']}] {rec['display_name']}**　{rec['text']}")
@@ -109,7 +137,7 @@ class AsyncCaptionStore:
     秒再弹保存未完成」正是「主线程 join 卡在磁盘上」的后果。
     """
 
-    def __init__(self, directory, title, *, path=None, on_error=None):
+    def __init__(self, directory, title, *, path=None, on_error=None, project=''):
         self.queue = queue.Queue()
         self.on_error = on_error or (lambda exc: None)
         self.error = None          # 致命错误：写线程已退出，之后的记录不再落盘
@@ -117,11 +145,18 @@ class AsyncCaptionStore:
         self.closed = False
         self._close_sent = False
         self._db_error = None      # SQLite 本身写不进去：这才是真的丢数据
+        self.project = (project or '').strip()
         self.path = Path(path).with_suffix('.md') if path else Path(directory) / (
             f"{datetime.now():%Y-%m-%d_%H%M%S}_{uuid.uuid4().hex[:12]}.md")
-        self.thread = threading.Thread(target=self._run, args=(directory, title, path),
+        self.thread = threading.Thread(target=self._run, args=(directory, title, path, self.project),
                                        daemon=True, name='caption-store-writer')
         self.thread.start()
+
+    def set_project(self, project):
+        if self.closed or self.error:
+            return
+        self.project = (project or '').strip()
+        self.queue.put(('project', self.project))
 
     def upsert(self, record, name, timestamp):
         if self.closed:
@@ -171,18 +206,18 @@ class AsyncCaptionStore:
             self._report(exc)
             return False
 
-    def _run(self, directory, title, existing):
+    def _run(self, directory, title, existing, project=''):
         store = None
         pending = None
         try:
             # A new path must be exclusively created, even when two sessions share a title.
             if existing is None:
                 Path(directory).mkdir(parents=True, exist_ok=True)
-                store = CaptionStore(directory, title, path=self.path, project_each=False)
+                store = CaptionStore(directory, title, path=self.path, project_each=False, project=project)
                 # Expose the actual unique filename before the first write.
                 self.path = store.path
             else:
-                store = CaptionStore(directory, title, path=existing, project_each=False)
+                store = CaptionStore(directory, title, path=existing, project_each=False, project=project)
             dirty, last = False, time.monotonic()
             # dict 保留首次入队顺序，同 ID 则以最新快照替换。失败时不能把旧
             # batch 放回队尾，否则它可能晚于人工编辑写入，反而覆盖新内容。
@@ -211,6 +246,12 @@ class AsyncCaptionStore:
                         batch.append(next_payload)
                     for item in batch:
                         unwritten[item[0]['id']] = item
+                if kind == 'project':
+                    try:
+                        store.set_project(payload)
+                        dirty = True
+                    except Exception as exc:
+                        self._report(exc)
                 closing = closing or kind == 'close'
                 if unwritten and (kind in ('flush', 'close') or time.monotonic() >= retry_after):
                     if self._persist(store, list(unwritten.values())):

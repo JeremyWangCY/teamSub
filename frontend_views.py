@@ -25,10 +25,11 @@ def card(parent):
     return c.body
 
 
-def open_export(app, records=None, title=None, initial_format=None):
+def open_export(app, records=None, title=None, initial_format=None, started=None):
     live = records is None
     frozen = ME.snapshot(app.records if live else records)
-    title = title or app.reader.meeting_title or '会议记录'
+    raw_title = (title if title is not None else getattr(app.reader, 'meeting_title', '')) or ''
+    title = raw_title or '会议记录'
     current = ME.snapshot(ME.filtered(app.records, app.speaker_filter, app.search.value(),
                                      getattr(app, 'display_start', 0))) if live else frozen
     if not frozen:
@@ -139,9 +140,17 @@ def open_export(app, records=None, title=None, initial_format=None):
                 result.configure(text=str(exc), fg=UK.C.RED)
                 state['busy'] = False
                 return
-            path = filedialog.asksaveasfilename(parent=app.root, title='导出会议快照',
-                defaultextension='.'+opt.format, initialfile='会议记录_'+time.strftime('%Y%m%d_%H%M%S')+'.'+opt.format,
-                filetypes=[(opt.format.upper(), '*.'+opt.format)])
+            export_dir = ME.resolve_export_dir(getattr(app.tcfg, 'export_dir', ''))
+            initial_name = ME.default_export_filename(
+                raw_title, opt.format, started=started, records=recs, export_dir=export_dir)
+            dialog_kwargs = dict(
+                parent=app.root, title='导出会议快照',
+                defaultextension='.'+opt.format, initialfile=initial_name,
+                filetypes=[(opt.format.upper(), '*.'+opt.format)],
+            )
+            if export_dir is not None and export_dir.is_dir():
+                dialog_kwargs['initialdir'] = str(export_dir)
+            path = filedialog.asksaveasfilename(**dialog_kwargs)
             if not path:
                 state['busy'] = False
                 return
@@ -616,17 +625,18 @@ def open_history(app):
                 status.configure(text='请先选择会议记录。')
                 return
             if action in ('view','resume') and len(sessions)!=1:
-                status.configure(text='查看或续接时请选择一场会议；合并导出支持多选。')
+                status.configure(text='查看或续接请选一场；合并或导出支持多选。')
                 return
-            paths = [s.path for s in sessions]
+            ordered = sorted(sessions, key=lambda s: s.started) if len(sessions) > 1 else sessions
+            paths = [s.path for s in ordered]
             state['scroll'] = listing.yview()[0]
             if action == 'resume':
                 app.resume_meeting(sessions[0])
             else:
                 def done(records):
-                    title = sessions[0].title if len(sessions)==1 else '合并会议（所选列表顺序）'
+                    title = ordered[0].title if len(ordered)==1 else f'{ordered[0].title}（合并 {len(ordered)} 场）'
                     if action == 'export':
-                        open_export(app, records, title)
+                        open_export(app, records, title, started=ordered[0].started)
                     else:
                         view_history(app, sessions[0], records)
                 app.background(lambda: MR.merge_sessions(paths), done)
@@ -753,11 +763,71 @@ def open_history(app):
             app.background(lambda: MR.move_sessions_to_project(paths, target), done,
                            lambda exc: app._notice('移动项目失败：' + str(exc)))
 
+        def do_combine():
+            sessions = selected()
+            if len(sessions) < 2:
+                status.configure(text='合并请至少选择 2 场会议。')
+                return
+            if any(MT.active_job(app, s.path) for s in sessions):
+                status.configure(text='所选会议正在补译，请先取消补译再合并。')
+                return
+            ordered = sorted(sessions, key=lambda s: s.started)
+            merged_title = ordered[0].title
+            lines = ['· ' + s.summary() for s in ordered[:6]]
+            if len(ordered) > 6:
+                lines.append(f'· 另外还有 {len(ordered) - 6} 场')
+            body = (f'将把以下 {len(ordered)} 场会议按时间顺序合并为 1 场「{merged_title}」，'
+                    '并自动去除重启衔接产生的重复字幕：\n\n'
+                    + '\n'.join(lines)
+                    + '\n\n原零散记录会移入系统回收站（可还原）。')
+            if any(is_recording(s) for s in ordered):
+                body += '\n\n正在记录的这一场会先停止采集并保存，之后新字幕将记到新会议里。'
+            if not messagebox.askyesno(f'合并会议（{len(ordered)} 场）', body,
+                                       parent=app.root, default='yes'):
+                return
+            paths = [s.path for s in ordered]
+            if any(is_recording(s) for s in ordered):
+                try:
+                    app.detach_session()
+                except Exception as exc:
+                    status.configure(text='合并未完成：' + str(exc)[:300])
+                    return
+            active = getattr(app, 'save_path', None)
+
+            def work():
+                new_path, kept, deduped = MR.combine_sessions(
+                    paths, title=merged_title, directory=CAPTION_DIR)
+                del_res = MR.delete_sessions(paths, active_path=active)
+                return new_path, kept, deduped, del_res
+
+            def done(res):
+                if not b.winfo_exists():
+                    return
+                _new_path, kept, deduped, del_res = res
+                dup_txt = f'，去重 {deduped} 条' if deduped else ''
+                if del_res.refused:
+                    state['note'] = (f'已合并为 1 场（共 {kept} 条{dup_txt}），'
+                                     f'但有 {len(del_res.refused)} 个旧文件未移入回收站')
+                else:
+                    state['note'] = f'已合并 {len(ordered)} 场为 1 场（共 {kept} 条{dup_txt}）'
+                refresh()
+                import frontend_shell as FS
+                FS.refresh_recent(app)
+
+            def failed(exc):
+                state['note'] = '合并失败：' + str(exc)[:300]
+                refresh()
+
+            status.configure(text='正在合并会议…')
+            app.background(work, done, failed)
+
         # 1000px 最小窗口下整排要放得下：所有行操作统一收敛到底栏。
         for text, action, kind, icon in [('打开记录', 'view', 'tint', None),
-                                         ('导出 / 合并', 'export', 'primary', 'export'),
-                                         ('续接', 'resume', 'ghost', None)]:
+                                         ('导出', 'export', 'primary', 'export')]:
             UK.Pill(row, text, lambda a=action: read(a), kind=kind, icon=icon, padx=10).pack(side='left', padx=(0, 6))
+        UK.Pill(row, '合并', do_combine, kind='secondary', padx=10,
+                tooltip='将多选的零散记录按时间合并为 1 场').pack(side='left', padx=(0, 6))
+        UK.Pill(row, '续接', lambda: read('resume'), kind='ghost', padx=10).pack(side='left', padx=(0, 6))
         UK.Pill(row, '移动项目', move_selected, kind='ghost', padx=10).pack(side='left', padx=(0, 6))
         UK.Pill(row, '重命名', rename_selected, kind='ghost', icon='edit',
                 padx=10, tooltip='F2').pack(side='left', padx=(0, 6))
@@ -770,7 +840,7 @@ def open_history(app):
             except OSError as exc:
                 app._notice('无法打开记录文件夹：' + str(exc))
         UK.Pill(row, '刷新', refresh, kind='ghost', icon='refresh', padx=10).pack(side='right')
-        UK.Pill(row, '打开记录文件夹', open_records_folder, kind='secondary', padx=10).pack(side='right', padx=(0, 6))
+        UK.Pill(row, '记录文件夹', open_records_folder, kind='secondary', padx=10).pack(side='right', padx=(0, 6))
         listing.bind('<Double-Button-1>',lambda e: read('view'))
         refresh()
     app._show_sheet('历史会议', build)
@@ -1046,7 +1116,7 @@ def view_history(app, session, records):
             for w in actions.winfo_children():
                 w.destroy()
             UK.Pill(actions, '导出整场记录',
-                    lambda: open_export(app, state['records'], session.title),
+                    lambda: open_export(app, state['records'], session.title, started=session.started),
                     kind='primary').pack(side='right')
             UK.Pill(actions, '完成编辑' if state['editing'] else '编辑记录',
                     toggle_edit,

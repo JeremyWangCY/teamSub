@@ -200,6 +200,113 @@ def merge_sessions(paths):
     return records
 
 
+def _norm_dedup_key(rec):
+    name = re.sub(r'\s+', ' ', (rec.get('name') or rec.get('raw') or '').strip().lower())
+    text = re.sub(r'\s+', ' ', (rec.get('text') or '').strip().lower())
+    return (name, text)
+
+
+def combine_sessions(paths, *, title=None, project=None, directory=None):
+    """把多场历史会议按时间顺序合并为 1 场持久化记录（自动去除重启衔接产生的重复字幕）。
+
+    返回 (new_md_path, kept_count, deduped_count)。
+    """
+    from caption_store import CaptionStore
+    import uuid
+
+    paths = [Path(p) for p in paths]
+    if len(paths) < 2:
+        raise ValueError('至少需要选择 2 场会议才能合并')
+
+    # 按开始时间从早到晚排序，确保合并后时间线正确
+    items = []
+    for idx, p in enumerate(paths):
+        sess_title, recs = load_session(p)
+        started_iso, proj = '', ''
+        db_path = p.with_suffix('.sqlite3')
+        if db_path.exists():
+            try:
+                db = _connect(db_path)
+                try:
+                    t, s, pr = _read_session_header(db)
+                    sess_title = sess_title or t
+                    started_iso = str(s or '').strip()
+                    proj = (pr or '').strip()
+                finally:
+                    db.close()
+            except Exception:
+                pass
+        try:
+            started_dt = datetime.fromisoformat(started_iso) if started_iso else datetime.fromtimestamp(p.stat().st_mtime)
+        except ValueError:
+            started_dt = datetime.fromtimestamp(p.stat().st_mtime)
+        if not started_iso:
+            started_iso = started_dt.isoformat(timespec='seconds')
+        items.append((started_dt, idx, p, sess_title or p.stem, started_iso, proj, recs))
+    items.sort(key=lambda x: (x[0], x[1]))
+
+    earliest_dt, _, first_path, first_title, earliest_iso, first_proj, _ = items[0]
+    merged_title = (title or '').strip() or first_title or '合并会议'
+    if project is None:
+        merged_project = next((it[5] for it in items if it[5]), '')
+    else:
+        merged_project = (project or '').strip()
+
+    merged = []
+    seen_ids = set()
+    deduped = 0
+    for _, _, _, _, _, _, recs in items:
+        # 仅在跨会话边界对最近 60 条做去重，保留同一会话内真实重复发言
+        tail_index = {}
+        tail_start = max(0, len(merged) - 60)
+        for pos in range(tail_start, len(merged)):
+            tail_index[_norm_dedup_key(merged[pos])] = pos
+
+        for rec in recs:
+            key = _norm_dedup_key(rec)
+            if key[1] and key in tail_index:
+                existing = merged[tail_index[key]]
+                if not existing.get('tr') and rec.get('tr') and rec.get('tr_status') == 'ok':
+                    existing['tr'] = rec.get('tr')
+                    existing['tr_status'] = 'ok'
+                    if rec.get('qa'):
+                        existing['qa'] = rec.get('qa')
+                deduped += 1
+                continue
+            item = dict(rec)
+            rid = item.get('id') or uuid.uuid4().hex
+            if rid in seen_ids:
+                rid = uuid.uuid4().hex
+            item['id'] = rid
+            seen_ids.add(rid)
+            merged.append(item)
+
+    target_dir = Path(directory) if directory else first_path.parent
+    stem = f"{earliest_dt:%Y-%m-%d_%H%M%S}_{uuid.uuid4().hex[:12]}"
+    out_path = target_dir / (stem + '.md')
+    store = CaptionStore(target_dir, merged_title, path=out_path,
+                         project_each=False, project=merged_project)
+    try:
+        with store.db:
+            store.db.execute('UPDATE session SET started = ?, title = ?, project = ?',
+                             (earliest_iso, merged_title, merged_project))
+        store.started = earliest_iso
+        store.title = merged_title
+        store.project = merged_project
+        rows = []
+        for rec in merged:
+            dname = rec.get('raw') or rec.get('name') or '未知发言人'
+            dtime = rec.get('display_time') or (
+                rec['ts'].strftime('%H:%M:%S') if rec.get('ts') else '较早')
+            rows.append((rec, dname, dtime))
+        if rows:
+            store.upsert_many(rows)
+        store.write_markdown()
+        return store.path, len(merged), deduped
+    finally:
+        store.close()
+
+
 def editable(path):
     """能否回写：只有带数据库的新版记录可以改。
 

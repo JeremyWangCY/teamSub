@@ -82,7 +82,7 @@ class MeetingDetailsTests(GuiTestCase):
         with patch.object(support.A,'CAPTION_DIR',directory), patch.object(V.os,'startfile') as launch:
             self.app.open_history()
             self.pump()
-            self.button('打开记录文件夹').command()
+            self.button('记录文件夹').command()
             launch.assert_called_once_with(str(directory.resolve()))
             self.assertTrue(directory.is_dir())
             self.assertFalse(list(directory.iterdir()))
@@ -93,7 +93,7 @@ class MeetingDetailsTests(GuiTestCase):
             self.app.open_history()
             self.pump()
             with patch.object(V.os,'startfile',side_effect=OSError('拒绝访问')), patch.object(self.app,'_notice') as notice:
-                self.button('打开记录文件夹').command()
+                self.button('记录文件夹').command()
                 notice.assert_called_once_with('无法打开记录文件夹：拒绝访问')
         self.assertFalse(self.errors)
 
@@ -101,7 +101,7 @@ class MeetingDetailsTests(GuiTestCase):
         with patch.object(support.A,'CAPTION_DIR',Path(self.temporary.name)):
             self.app.open_history()
             self.pump()
-            buttons=[self.button(text) for text in ('打开记录','导出 / 合并','续接','重命名','删除','打开记录文件夹','刷新')]
+            buttons=[self.button(text) for text in ('打开记录','导出','合并','续接','重命名','删除','记录文件夹','刷新')]
             for button in buttons:
                 self.assertTrue(button.winfo_ismapped())
                 self.assertEqual(button.winfo_width(),button.winfo_reqwidth())

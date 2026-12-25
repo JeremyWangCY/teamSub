@@ -4,7 +4,104 @@ from datetime import datetime
 from pathlib import Path
 import copy
 import os
+import re
 import tempfile
+
+
+_ILLEGAL_FILENAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_SESSION_STAMP_RE = re.compile(r'(\d{4}-\d{2}-\d{2})_(\d{6})')
+_WIN_RESERVED_NAMES = frozenset(
+    {'CON', 'PRN', 'AUX', 'NUL'}
+    | {f'COM{i}' for i in range(1, 10)}
+    | {f'LPT{i}' for i in range(1, 10)}
+)
+
+
+def sanitize_filename(name, max_len=120):
+    """Sanitize a meeting title for use as a Windows filename stem."""
+    text = str(name or '')
+    text = _ILLEGAL_FILENAME_RE.sub('-', text)
+    text = re.sub(r'\s+', ' ', text)
+    text = re.sub(r'_+', '_', text)
+    text = text.strip(' .')
+    if max_len and len(text) > max_len:
+        text = text[:max_len].rstrip(' ._-')
+    if not text or not text.strip(' -_.'):
+        return ''
+    if text.upper() in _WIN_RESERVED_NAMES:
+        return ''
+    return text
+
+
+def resolve_meeting_datetime(started=None, records=None, now=None):
+    """Determine the meeting start datetime from session metadata or records."""
+    if isinstance(started, datetime):
+        return started
+    if isinstance(started, str) and started.strip():
+        try:
+            return datetime.fromisoformat(started.strip())
+        except ValueError:
+            pass
+    for r in (records or ()):
+        ts = r.get('ts')
+        if isinstance(ts, datetime):
+            return ts
+    for r in (records or ()):
+        origin = str(r.get('source_session') or '')
+        m = _SESSION_STAMP_RE.search(origin)
+        if m:
+            try:
+                return datetime.strptime(m.group(1) + m.group(2), '%Y-%m-%d%H%M%S')
+            except ValueError:
+                pass
+    return now or datetime.now()
+
+
+def resolve_export_dir(configured=''):
+    """Return configured export directory as Path (creating it if needed), or None if unset."""
+    raw = str(configured or '').strip()
+    if not raw:
+        return None
+    target = Path(raw)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return target
+
+
+def default_export_filename(title, ext, *, started=None, records=None, export_dir=None, now=None):
+    """Build `<sanitized title>_YYYY-MM-DD.<ext>` with fallback and collision avoidance."""
+    ext = str(ext or 'md').lstrip('.')
+    dt = resolve_meeting_datetime(started=started, records=records, now=now)
+    clean = sanitize_filename(title)
+    if not clean:
+        base = f'会议记录_{dt:%Y%m%d_%H%M%S}'
+        candidate = f'{base}.{ext}'
+        if export_dir is None:
+            return candidate
+        folder = Path(export_dir)
+        if not (folder / candidate).exists():
+            return candidate
+        idx = 2
+        while (folder / f'{base}_{idx}.{ext}').exists():
+            idx += 1
+        return f'{base}_{idx}.{ext}'
+
+    base = f'{clean}_{dt:%Y-%m-%d}'
+    candidate = f'{base}.{ext}'
+    if export_dir is None:
+        return candidate
+    folder = Path(export_dir)
+    if not (folder / candidate).exists():
+        return candidate
+    with_time = f'{base}_{dt:%H%M}.{ext}'
+    if not (folder / with_time).exists():
+        return with_time
+    idx = 2
+    while (folder / f'{base}_{dt:%H%M}_{idx}.{ext}').exists():
+        idx += 1
+    return f'{base}_{dt:%H%M}_{idx}.{ext}'
 
 
 @dataclass(frozen=True)

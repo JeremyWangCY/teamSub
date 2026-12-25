@@ -652,6 +652,7 @@ class Config:
     engine_profiles: dict = field(default_factory=dict)
     active_engine_profile: str = ""
     export_preferences: dict = field(default_factory=dict)
+    export_dir: str = ""                                    # 默认导出文件夹（空串 = 使用系统默认）
     projects: list = field(default_factory=list)            # 历史会议项目文件夹列表
     active_project: str = ""                                # 实时会议当前选中的项目（空串 = 未分组）
 

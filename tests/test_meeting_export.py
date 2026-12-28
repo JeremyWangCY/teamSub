@@ -90,6 +90,82 @@ class MeetingExportNamingTests(unittest.TestCase):
             third = ME.default_export_filename(title, 'md', started=started, export_dir=folder)
             self.assertEqual(third, 'EU-Platform 12-8M Weekly meeting_2026-12-24_1104_2.md')
 
+    def test_strip_window_suffix_variants(self):
+        self.assertEqual(
+            ME.strip_window_suffix('Platform Harness discussion | Example Corp | alice@example.com'),
+            'Platform Harness discussion',
+        )
+        self.assertEqual(
+            ME.strip_window_suffix('EU-Platform 12/8M Weekly meeting - Example Corp - bob@example.com'),
+            'EU-Platform 12/8M Weekly meeting',
+        )
+        self.assertEqual(
+            ME.strip_window_suffix('[Project A][Bi-weekly] Sync | Example Corp | user@example.com | Microsoft Teams'),
+            '[Project A][Bi-weekly] Sync',
+        )
+        self.assertEqual(
+            ME.default_export_filename(
+                'Platform Harness discussion | Example Corp | alice@example.com',
+                'md',
+                started='2026-12-28T10:00:11',
+            ),
+            'Platform Harness discussion_2026-12-28.md',
+        )
+
+    def test_resolve_archive_dir_reuses_prefixed_folder_or_creates_new(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            prefixed = base / '线束会Platform Harness discussion'
+            prefixed.mkdir()
+
+            # Reuses existing folder containing the meeting name (even with prefix & window suffix)
+            target1 = ME.resolve_archive_dir(
+                str(base),
+                'Platform Harness discussion | Example Corp | alice@example.com',
+                started='2026-12-28T10:00:11',
+            )
+            self.assertEqual(target1, prefixed / '2026-12-28')
+            self.assertTrue(target1.is_dir())
+
+            # Creates <export_dir>/<meeting>/<YYYY-MM-DD> when no existing folder matches
+            target2 = ME.resolve_archive_dir(
+                str(base),
+                'EU-Platform 12/8M Weekly meeting - Example Corp - bob@example.com',
+                started='2026-12-28T14:30:00',
+            )
+            self.assertEqual(target2, base / 'EU-Platform 12-8M Weekly meeting' / '2026-12-28')
+            self.assertTrue(target2.is_dir())
+
+            # Empty export_dir returns None
+            self.assertIsNone(ME.resolve_archive_dir('', 'Any Meeting', started='2026-12-28T10:00:00'))
+
+    def test_one_click_export_to_helm_writes_markdown_into_prefixed_folder(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'ws'
+            prefixed = root / '会议转录' / '线束会Platform Harness discussion'
+            prefixed.mkdir(parents=True)
+            cfg = Path(tmp) / 'helm_config.json'
+            cfg.write_text(json.dumps({'workspace': {'root': str(root)}}), encoding='utf-8')
+
+            self.assertEqual(ME.helm_workspace_root(config_path=cfg), root)
+            self.assertIsNone(ME.helm_workspace_root(config_path=Path(tmp) / 'missing.json'))
+
+            recs = [{'name': 'Alice', 'text': 'Check harness routing.', 'tr': '检查线束走向。',
+                     'tr_status': 'ok', 'ts': datetime(2026, 12, 28, 10, 0, 11)}]
+            out = ME.export_to_helm(
+                'Platform Harness discussion | Example Corp | alice@example.com',
+                recs,
+                started='2026-12-28T10:00:11',
+                config_path=cfg,
+                trigger_refresh=False,
+            )
+            self.assertEqual(out, prefixed / '2026-12-28' / 'Platform Harness discussion_2026-12-28.md')
+            self.assertTrue(out.is_file())
+            content = out.read_text(encoding='utf-8')
+            self.assertIn('# Platform Harness discussion', content)
+            self.assertIn('Check harness routing.', content)
+
 
 if __name__ == '__main__':
     unittest.main()

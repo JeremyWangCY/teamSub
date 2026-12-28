@@ -37,6 +37,7 @@ except Exception:                    # 缺模块时退化为任务栏模式
 from caption_store import CaptionStore, AsyncCaptionStore
 import meeting_export as ME
 import meeting_repository as MR
+import deep_link as DL
 
 try:
     from translator import (Config as TransConfig, TranslationService, detect_lang,
@@ -85,7 +86,7 @@ RESOURCE_DIR = _resource_dir()  # 只读资源（随 exe 打包）
 # 常量放在模块顶层（而不是 pyproject/打包元数据里），是为了让源码运行、
 # 冻结成 exe 两种方式读到的都是同一个值。
 APP_DISPLAY_NAME = "TeamSub"
-APP_VERSION = "0.4.3"
+APP_VERSION = "0.4.4"
 
 CAPTION_DIR = Path(os.environ.get("TEAMSUB_DATA_DIR", APP_DIR)) / "captions"
 
@@ -3429,6 +3430,41 @@ class App:
         import frontend_views
         frontend_views.open_history(self)
 
+    def open_session_by_stem(self, stem):
+        """Restore main window and open the history detail view for `stem`."""
+        self.restore_main()
+        try:
+            hwnd = self.root.winfo_id()
+            if hwnd:
+                _focus_teamsub(hwnd)
+        except Exception:
+            pass
+        norm = DL.parse_deep_link(stem)
+        if not norm:
+            self.open_history()
+            return
+        self.open_history()
+
+        def load():
+            session = DL.find_session_by_stem(CAPTION_DIR, norm, MR.list_sessions)
+            if session is None:
+                return None, None
+            records = MR.merge_sessions([session.path])
+            return session, records
+
+        def done(res):
+            session, records = res
+            if session is None:
+                self.flash(f"未找到会议记录：{norm}")
+                return
+            import frontend_views
+            frontend_views.view_history(self, session, records)
+
+        def failed(exc):
+            self.flash(f"打开会议记录失败：{exc}")
+
+        self.background(load, done, failed)
+
     def open_reading(self):
         import frontend_views
         frontend_views.open_reading(self)
@@ -4415,12 +4451,40 @@ def init_ui_scale(root):
     UK.install_scale(scale)
 
 
+def _ipc_file_path() -> Path:
+    return data_dir() / "cache" / "ipc.json"
+
+
 def main():
     # 隔离诊断必须先于单实例、配置读取和正常启动目录写入。
     if len(sys.argv) == 3 and sys.argv[1] == '--self-test':
         from runtime_diagnostics import run_self_test
         raise SystemExit(0 if run_self_test(sys.argv[2]) else 1)
+
+    cli = DL.parse_cli_args(sys.argv[1:])
+    if cli["register_only"]:
+        ok = DL.register_url_protocol(
+            executable=sys.executable,
+            script=Path(__file__).resolve(),
+            frozen=getattr(sys, "frozen", False),
+        )
+        raise SystemExit(0 if ok else 1)
+
+    requested_session = cli["session"]
+    ipc_file = _ipc_file_path()
+    if requested_session and DL.send_ipc_command(
+        ipc_file, {"action": "open_session", "session": requested_session}
+    ):
+        return
+
     if not _acquire_single_instance():
+        if requested_session:
+            for _ in range(10):
+                if DL.send_ipc_command(
+                    ipc_file, {"action": "open_session", "session": requested_session}
+                ):
+                    return
+                time.sleep(0.3)
         return
     # 数据目录建不出来时用中文说清楚，别留给 PyInstaller 弹英文栈
     problem = _ensure_data_dirs()
@@ -4432,6 +4496,11 @@ def main():
         except Exception:
             pass
         return
+    DL.register_url_protocol(
+        executable=sys.executable,
+        script=Path(__file__).resolve(),
+        frozen=getattr(sys, "frozen", False),
+    )
     _write_instance_file()
     _enable_dpi_awareness()
     root = tk.Tk()
@@ -4441,8 +4510,24 @@ def main():
         root.iconbitmap(default=str(RESOURCE_DIR / "teamsub.ico"))
     except Exception:
         pass
+    ipc_server = None
     try:
         app = App(root)
+
+        def on_ipc(msg):
+            action = str(msg.get("action") or "")
+            if action == "open_session":
+                stem = str(msg.get("session") or "")
+                root.after(0, lambda s=stem: app.open_session_by_stem(s))
+            elif action == "focus":
+                root.after(0, app.restore_main)
+
+        try:
+            ipc_server = DL.IPCServer(ipc_file, on_ipc)
+            ipc_server.start()
+        except Exception:
+            ipc_server = None
+
         if tray_mod is not None:
             try:
                 tray = tray_mod.TrayIcon(RESOURCE_DIR / "teamsub.ico")
@@ -4452,11 +4537,17 @@ def main():
                     log_note("托盘图标挂载失败 → 保留任务栏按钮")
             except Exception:
                 log_exception(*sys.exc_info(), "托盘初始化失败（退回任务栏模式）")
+
+        if requested_session:
+            root.after(250, lambda s=requested_session: app.open_session_by_stem(s))
+
         root.mainloop()
     except Exception:
         log_exception(*sys.exc_info(), "主循环异常")
         raise
     finally:
+        if ipc_server is not None:
+            ipc_server.stop()
         _clear_instance_file()
 
 

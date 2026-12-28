@@ -140,7 +140,12 @@ def open_export(app, records=None, title=None, initial_format=None, started=None
                 result.configure(text=str(exc), fg=UK.C.RED)
                 state['busy'] = False
                 return
-            export_dir = ME.resolve_export_dir(getattr(app.tcfg, 'export_dir', ''))
+            export_dir = ME.resolve_archive_dir(
+                getattr(app.tcfg, 'export_dir', ''),
+                raw_title,
+                started=started,
+                records=recs,
+            )
             initial_name = ME.default_export_filename(
                 raw_title, opt.format, started=started, records=recs, export_dir=export_dir)
             dialog_kwargs = dict(
@@ -168,6 +173,7 @@ def open_export(app, records=None, title=None, initial_format=None, started=None
                     app.tcfg.save()
                 except OSError:
                     app.flash('导出完成，但无法保存导出选项')
+                ME.notify_helm_portal_refresh()
                 if not result.winfo_exists():
                     app.flash('导出完成：'+str(output))
                     return
@@ -1112,12 +1118,52 @@ def view_history(app, session, records):
             rebuild_actions()
             paint()
 
+        def do_export_helm():
+            recs = ME.snapshot(state['records'])
+            if not recs:
+                progress.configure(text='没有可导出的记录。', fg=UK.C.RED)
+                return
+            saved = getattr(app.tcfg, 'export_preferences', {})
+            if not isinstance(saved, dict):
+                saved = {}
+            opt = ME.ExportOptions(
+                format='md',
+                content=saved.get('content', 'both') if saved.get('content') in ('both', 'source', 'translation') else 'both',
+                names=saved.get('names', True) if isinstance(saved.get('names', True), bool) else True,
+                timestamps=saved.get('timestamps', True) if isinstance(saved.get('timestamps', True), bool) else True,
+            )
+            progress.configure(text='正在导出到 Helm…', fg=UK.C.SUB)
+            helm_root = ME.helm_workspace_root()
+
+            def done(output):
+                if not progress.winfo_exists():
+                    app.flash('已导出到 Helm：' + output.name)
+                    return
+                try:
+                    rel = str(output.relative_to(helm_root)) if helm_root else output.name
+                except ValueError:
+                    rel = output.name
+                progress.configure(text=f'已导出到 Helm：{rel}', fg=UK.C.GREEN)
+
+            def failed(exc):
+                if progress.winfo_exists():
+                    progress.configure(text='导出到 Helm 失败：' + str(exc), fg=UK.C.RED)
+
+            app.background(
+                lambda: ME.export_to_helm(session.title, recs, started=session.started, options=opt),
+                done,
+                failed,
+            )
+
         def rebuild_actions():
             for w in actions.winfo_children():
                 w.destroy()
             UK.Pill(actions, '导出整场记录',
                     lambda: open_export(app, state['records'], session.title, started=session.started),
                     kind='primary').pack(side='right')
+            if ME.helm_workspace_root() is not None:
+                UK.Pill(actions, '导出到 Helm', do_export_helm,
+                        kind='tint').pack(side='right', padx=(0, 10))
             UK.Pill(actions, '完成编辑' if state['editing'] else '编辑记录',
                     toggle_edit,
                     kind='tint' if state['editing'] else 'ghost').pack(

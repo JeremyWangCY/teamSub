@@ -3,13 +3,21 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import copy
+import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
+import threading
 
 
 _ILLEGAL_FILENAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 _SESSION_STAMP_RE = re.compile(r'(\d{4}-\d{2}-\d{2})_(\d{6})')
+_TEAMS_SUFFIX_RE = re.compile(r'\s*[|\-–—]\s*Microsoft\s+Teams(?:\s*[|\-–—].*)?$', re.IGNORECASE)
+_PIPE_ORG_EMAIL_RE = re.compile(r'\s*\|\s*[^|]+(?:\s*\|\s*[^|]*@[^|]*)+$')
+_DASH_ORG_EMAIL_RE = re.compile(r'\s+-\s+[^-]+(?:\s+-\s+[^-]*@[^-]*)+$')
+_SINGLE_EMAIL_SUFFIX_RE = re.compile(r'(?:\s*\|\s*|\s+-\s+)[^\s|\-]*@[^\s|\-]*$')
 _WIN_RESERVED_NAMES = frozenset(
     {'CON', 'PRN', 'AUX', 'NUL'}
     | {f'COM{i}' for i in range(1, 10)}
@@ -17,9 +25,27 @@ _WIN_RESERVED_NAMES = frozenset(
 )
 
 
+def strip_window_suffix(name):
+    """Strip Teams window title suffixes like `| Company | email` or `- Company - email`."""
+    original = str(name or '').strip()
+    if not original:
+        return ''
+    text = original
+    for _ in range(3):
+        updated = _TEAMS_SUFFIX_RE.sub('', text).strip()
+        if updated == text:
+            break
+        text = updated
+    for pattern in (_PIPE_ORG_EMAIL_RE, _DASH_ORG_EMAIL_RE, _SINGLE_EMAIL_SUFFIX_RE):
+        updated = pattern.sub('', text).strip()
+        if updated and updated != text:
+            text = updated
+    return text or original
+
+
 def sanitize_filename(name, max_len=120):
     """Sanitize a meeting title for use as a Windows filename stem."""
-    text = str(name or '')
+    text = strip_window_suffix(name)
     text = _ILLEGAL_FILENAME_RE.sub('-', text)
     text = re.sub(r'\s+', ' ', text)
     text = re.sub(r'_+', '_', text)
@@ -68,6 +94,150 @@ def resolve_export_dir(configured=''):
     except OSError:
         pass
     return target
+
+
+def resolve_archive_dir(configured, title, *, started=None, records=None, now=None):
+    """Resolve `<meeting_folder>/<YYYY-MM-DD>/` under `configured` export_dir.
+
+    Reuses an existing first-level subfolder whose name contains the sanitized
+    meeting name (e.g. a user-prefixed folder), otherwise creates `<export_dir>/<meeting>/<date>`.
+    """
+    base = resolve_export_dir(configured)
+    if base is None:
+        return None
+    clean = sanitize_filename(title)
+    if not clean:
+        return base
+    dt = resolve_meeting_datetime(started=started, records=records, now=now)
+    date_folder = f'{dt:%Y-%m-%d}'
+
+    matched = None
+    needle = clean.casefold()
+    try:
+        subdirs = [p for p in base.iterdir() if p.is_dir()]
+    except OSError:
+        subdirs = []
+    exact = [p for p in subdirs if p.name.casefold() == needle]
+    if exact:
+        matched = exact[0]
+    else:
+        contains = [p for p in subdirs if needle in p.name.casefold()]
+        if contains:
+            matched = min(contains, key=lambda p: (len(p.name), p.name.casefold()))
+
+    meeting_dir = matched if matched is not None else (base / clean)
+    target = meeting_dir / date_folder
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return target
+
+
+def helm_workspace_root(config_path=None):
+    """Return Helm workspace root Path from ~/.helm/config.json if configured and present."""
+    cfg_path = Path(config_path) if config_path is not None else (Path.home() / '.helm' / 'config.json')
+    if not cfg_path.is_file():
+        return None
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    ws = cfg.get('workspace')
+    if not isinstance(ws, dict):
+        return None
+    raw_root = str(ws.get('root') or '').strip()
+    if not raw_root:
+        return None
+    root = Path(raw_root)
+    return root if root.is_dir() else None
+
+
+def export_to_helm(title, records, *, started=None, options=None, config_path=None, trigger_refresh=True):
+    """One-click export into `<helm_workspace>/会议转录/<meeting>/<YYYY-MM-DD>/<meeting>_YYYY-MM-DD.md`."""
+    root = helm_workspace_root(config_path=config_path)
+    if root is None:
+        raise RuntimeError('未检测到有效的 Helm 工作区配置（~/.helm/config.json）')
+    opt = options if isinstance(options, ExportOptions) else ExportOptions(format='md')
+    if opt.format != 'md':
+        opt = ExportOptions(
+            format='md',
+            content=opt.content,
+            names=opt.names,
+            timestamps=opt.timestamps,
+            synthetic_timing=False,
+        )
+    base_dir = root / '会议转录'
+    archive_dir = resolve_archive_dir(str(base_dir), title, started=started, records=records)
+    if archive_dir is None:
+        raise RuntimeError('无法创建 Helm 导出目录')
+    filename = default_export_filename(title, 'md', started=started, records=records, export_dir=archive_dir)
+    clean_title = strip_window_suffix(title) or str(title or '').strip() or '会议记录'
+    output = write_export(archive_dir / filename, clean_title, records, opt)
+    if trigger_refresh:
+        notify_helm_portal_refresh(config_path=config_path)
+    return output
+
+
+def notify_helm_portal_refresh(config_path=None):
+    """Best-effort, non-blocking Helm portal refresh if ~/.helm/config.json exists."""
+    cfg_path = Path(config_path) if config_path is not None else (Path.home() / '.helm' / 'config.json')
+    if not cfg_path.is_file():
+        return False
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+    except Exception:
+        return False
+    if not isinstance(cfg, dict) or not (cfg.get('portal') or cfg.get('workspace')):
+        return False
+
+    ws_root = ''
+    if isinstance(cfg.get('workspace'), dict):
+        ws_root = str(cfg['workspace'].get('root') or '').strip()
+
+    commands = []
+    helm_bin = shutil.which('helm')
+    if helm_bin:
+        commands.append([helm_bin, 'portal'])
+    portal_cfg = cfg.get('portal') if isinstance(cfg.get('portal'), dict) else {}
+    cli_hint = str(portal_cfg.get('cli') or cfg.get('helm_root') or '').strip()
+    py_bin = shutil.which('python') or shutil.which('py')
+    if cli_hint and py_bin:
+        hint_path = Path(cli_hint)
+        cli_script = hint_path / 'helm' / 'cli.py' if hint_path.is_dir() else hint_path
+        if cli_script.is_file():
+            commands.append([py_bin, str(cli_script), 'portal'])
+    if py_bin:
+        commands.append([py_bin, '-m', 'helm', 'portal'])
+
+    def _run():
+        try:
+            from helm.portal import build_portal  # type: ignore
+            if ws_root:
+                build_portal(Path(ws_root))
+                return
+        except Exception:
+            pass
+        flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        for cmd in commands:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=20,
+                    creationflags=flags,
+                )
+                if proc.returncode == 0:
+                    return
+            except Exception:
+                continue
+
+    threading.Thread(target=_run, name='TeamSub-HelmRefresh', daemon=True).start()
+    return True
 
 
 def default_export_filename(title, ext, *, started=None, records=None, export_dir=None, now=None):
